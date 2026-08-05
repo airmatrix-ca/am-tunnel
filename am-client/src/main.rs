@@ -280,17 +280,14 @@ async fn listen(tunnel: Rc<Tunnel>, listener: TcpListener, remote: u16, forward_
             }
         };
         tcp.set_nodelay(true).ok();
-        let forward_slot = match forward_slots.try_acquire() {
-            Some(slot) => slot,
-            None => {
-                kvlog::warn!(
-                    "local connection refused, forwarding limit reached",
-                    peer = %peer,
-                    remote = remote,
-                );
-                drop(tcp);
-                continue;
-            }
+        let Some(forward_slot) = forward_slots.try_acquire() else {
+            kvlog::warn!(
+                "local connection refused, forwarding limit reached",
+                peer = %peer,
+                remote = remote,
+            );
+            drop(tcp);
+            continue;
         };
         let forwarding = {
             let tunnel = tunnel.clone();
