@@ -1,0 +1,168 @@
+# am-server / am-client
+
+TCP tunnelling over [iroh](https://github.com/n0-computer/iroh). A server exposes a fixed set of
+TCP backends under a static cryptographic identity. Clients connect to that identity and map the
+exposed ports onto local listeners.
+
+Clients reach the server by public key. Direct connections are made through NATs where possible,
+falling back to a relay, so neither side needs a routable address or an open firewall port.
+
+## Build
+
+```
+cargo build --release
+```
+
+Binaries land in `target/release/am-server` and `target/release/am-client`.
+
+## Serving
+
+Generate an identity for the server:
+
+```
+am-server keygen
+```
+
+```
+key = "168747a0ac85e0009ab70b2693ad24f1b74e218904ba505b04e5d3bf858b6037"
+# public key: 26a34fb973f2a1d98c3701ba3d3c7ee7696fec5fbcb26722e23fad00b1d91a0f
+```
+
+Put the `key` line in a config file and list the forwards to offer. The left side of each entry is
+the port clients ask for, the right side is the backend it reaches:
+
+```toml
+key = "168747a0ac85e0009ab70b2693ad24f1b74e218904ba505b04e5d3bf858b6037"
+allow_anonymous = true
+
+[forward]
+"9304" = "192.168.0.2:3249"
+"3821" = "127.0.0.1:44"
+```
+
+```
+am-server serve ./am-server.toml
+```
+
+The `allow_anonymous` line explicitly opts this example into bearer-key access. Omit it and
+configure client keys for the safer default described below.
+
+The public key is logged at startup. Give it to clients. Keep the config file readable only by the
+account running the server, since it holds the secret key.
+
+## Joining
+
+```
+am-client join -d 9304:9304 -d 3821:3821 --key 26a34fb973f2a1d98c3701ba3d3c7ee7696fec5fbcb26722e23fad00b1d91a0f
+```
+
+Each `-d` takes `[BIND:]LOCAL:REMOTE`. `LOCAL` is the port to listen on, `REMOTE` is the port the
+server offers. Connections to `127.0.0.1:9304` now reach `192.168.0.2:3249` through the server.
+
+The bind address defaults to `127.0.0.1`. Prefix a different one to share the tunnel with the rest
+of the network:
+
+```
+am-client join -d 0.0.0.0:8080:9304 --key 26a34fb...
+```
+
+Ports are checked when the client starts, so a port the server will not serve is reported
+immediately rather than on the first connection.
+
+## Access control
+
+The server denies every client by default. Add client sections to authorize stable client
+identities:
+
+```toml
+key = "168747a0ac85e0009ab70b2693ad24f1b74e218904ba505b04e5d3bf858b6037"
+
+[forward]
+"9304" = "192.168.0.2:3249"
+"3821" = "127.0.0.1:44"
+
+[client.alice]
+key = "072797d5b7c76dacf8200e24037b993f1673ab0e24cd949e7d9f19f4423d3329"
+allow = [9304]
+
+[client.bob]
+key = "abbd231a5221229b6805acac6fdbdb2e85c777ee14e01d43e001bac38df470c6"
+```
+
+`allow` limits a client to those ports. Leave it out and the client gets every forward, as bob does
+above. Connections from any other key are refused during the handshake.
+
+For a deliberately open server, set `allow_anonymous = true` and do not add any `[client]`
+sections. Anybody holding the server public key may then use every forward. The two modes cannot
+be combined, preventing a client from bypassing its `allow` restrictions with a fresh identity.
+
+A client needs a stable identity to be listed. Generate one and pass it through the environment:
+
+```
+am-client keygen
+AM_SECRET=36f0621c0d7dafb902a23d9b1614a0f4a8281823ddf37be53d3808862986d602 am-client join -d 9304:9304 --key 26a34fb...
+```
+
+Without `AM_SECRET` the client generates a fresh key each run, which works only against a server
+with `allow_anonymous = true`.
+
+## Configuration reference
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `key` | yes | Secret key of the server, 64 hex characters from `am-server keygen`. |
+| `allow_anonymous` | no | Permit unlisted clients to use every forward. Defaults to `false` and cannot be combined with `[client]`. |
+| `forward.<port>` | yes | Backend address a client reaches by asking for `<port>`. |
+| `client.<name>.key` | with a `[client]` section | Public key of an authorised client. |
+| `client.<name>.allow` | no | Ports that client may ask for. Defaults to all of them. |
+
+Every parse error is reported with its position, so one run surfaces the whole list.
+
+## Logging
+
+Both binaries log through [kvlog](https://crates.io/crates/kvlog), writing to stdout by default.
+Set `KVLOG_COLLECTOR_CONFIG` to send logs elsewhere, for example
+`KVLOG_COLLECTOR_CONFIG=SingleFile:/var/log/am-server.log`.
+
+Connection logs distinguish the selected iroh path:
+
+- `P2P connection active` means application traffic is using a direct IP path.
+- `relay proxy active` means application traffic is passing through an encrypted iroh relay.
+- A later P2P message shows that a connection initially using a relay successfully migrated to a
+  direct path.
+- `proxying TCP connection` identifies each active TCP forwarding attempt. Its `path` field is
+  `p2p`, `relay`, `custom`, or `unknown`. Server-side messages also include the client identity,
+  configured client name, requested port, and backend.
+
+## Behaviour worth knowing
+
+- The client holds one connection to the server and opens a stream per TCP connection. If the
+  server restarts, the requests in flight fail and the next one reconnects.
+- The port list is checked once, at client start. If the server's forwards change while a client
+  is running, that client keeps listening on ports the server no longer serves and each
+  connection fails with a logged warning. Restart the client after changing the server config.
+- A backend the server cannot reach ends that one tunnelled connection. The client logs the reason
+  and keeps serving its listeners.
+- Traffic between client and server is encrypted and authenticated by the endpoint keys. Traffic
+  between the server and its backends is whatever the backend speaks.
+- Only the server publishes its address to the n0 DNS server. A client is never dialled, so it
+  looks the server up without announcing itself, and a stable `AM_SECRET` does not become a
+  public record of where that client is.
+- The server accepts at most 128 simultaneous client connections and 512 active streams overall,
+  and grants each connection at most 128 concurrent streams. That per-connection number is also
+  what each client process allows itself in active local forwards, so the two agree and excess
+  work is refused rather than queued. Each side also caps the memory QUIC will buffer on the
+  other's behalf at 16 MiB per connection.
+- Each configured client also has its own budget, 16 connections and 128 streams, so one client
+  cannot deny service to the others by reconnecting in a loop or opening every forward at once.
+  Anonymous clients share only the server-wide limits, since a fresh identity costs an attacker
+  nothing. At the connection limit the server asks new peers to retry with a token rather than
+  refusing outright, which makes an unreachable source address stop being worth anything.
+- Stream headers and backend connection attempts time out after 10 seconds. Listener accept errors
+  back off briefly to avoid a tight error loop during file-descriptor exhaustion.
+- On Ctrl-C both binaries stop accepting and give forwards already copying bytes up to 10 seconds
+  to finish before the connection is torn down.
+- The server warns at startup about an `allow` entry naming a port with no forward, and about a
+  config file other accounts can read, but starts either way.
+- Nagle's algorithm is disabled on both TCP hops, so interactive protocols are not delayed
+  waiting for the peer's ACK.

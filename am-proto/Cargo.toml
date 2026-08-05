@@ -1,0 +1,10 @@
+[package]
+name = "am-proto"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+futures-util = { workspace = true }
+iroh = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
