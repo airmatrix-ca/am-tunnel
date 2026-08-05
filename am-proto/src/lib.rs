@@ -30,7 +30,6 @@ use tokio::{
     io::{AsyncWriteExt, BufReader},
     net::TcpStream,
 };
-use tokio_util::sync::CancellationToken;
 
 /// ALPN identifying this protocol.
 pub const ALPN: &[u8] = b"am-tunnel/0";
@@ -82,18 +81,6 @@ pub const CLOSE_BUSY: u32 = 503;
 /// `tokio::io::copy` is hardcoded to 8 KiB, which is small against a stream window measured in
 /// megabytes.
 const TCP_READ_BUFFER: usize = 64 * 1024;
-
-/// Why one direction of [`forward_bidi`] stopped early.
-///
-/// The distinction has to be in the type rather than in an [`io::ErrorKind`]: a sentinel of
-/// `Interrupted` is indistinguishable from a genuine `EINTR` off the TCP socket, and swallowing
-/// one of those would report a truncated forward as a clean close.
-enum Stop {
-    /// The other direction failed and cancelled this one.
-    Aborted,
-    /// This direction itself failed.
-    Failed(io::Error),
-}
 
 /// Builds the QUIC transport configuration for an endpoint.
 ///
@@ -271,22 +258,16 @@ pub async fn forward_bidi(
 ) -> io::Result<()> {
     let (read, mut write) = tcp.into_split();
     let mut read = BufReader::with_capacity(TCP_READ_BUFFER, read);
-    let token = CancellationToken::new();
 
     let upload = async {
-        let result = tokio::select! {
-            result = tokio::io::copy_buf(&mut read, &mut send) => result,
-            _ = token.cancelled() => return Err(Stop::Aborted),
-        };
-        match result {
+        match tokio::io::copy_buf(&mut read, &mut send).await {
             Ok(bytes) => {
                 send.finish().ok();
                 Ok(bytes)
             }
             Err(err) => {
                 send.reset(VarInt::from_u32(0)).ok();
-                token.cancel();
-                Err(Stop::Failed(err))
+                Err(err)
             }
         }
     };
@@ -296,17 +277,8 @@ pub async fn forward_bidi(
     let download = async {
         let mut copied = 0u64;
         loop {
-            let chunk = tokio::select! {
-                chunk = recv.read_chunk(usize::MAX) => chunk,
-                _ = token.cancelled() => return Err(Stop::Aborted),
-            };
-            let result = match chunk {
-                // The write has to be cancellable too, otherwise a peer that stops reading
-                // keeps this direction blocked long after the other one has failed.
-                Ok(Some(chunk)) => tokio::select! {
-                    written = write.write_all(&chunk) => written.map(|()| chunk.len()),
-                    _ = token.cancelled() => return Err(Stop::Aborted),
-                },
+            let result = match recv.read_chunk(usize::MAX).await {
+                Ok(Some(chunk)) => write.write_all(&chunk).await.map(|()| chunk.len()),
                 Ok(None) => break,
                 Err(err) => Err(io::Error::from(err)),
             };
@@ -314,8 +286,7 @@ pub async fn forward_bidi(
                 Ok(bytes) => copied += bytes as u64,
                 Err(err) => {
                     recv.stop(VarInt::from_u32(0)).ok();
-                    token.cancel();
-                    return Err(Stop::Failed(err));
+                    return Err(err);
                 }
             }
         }
@@ -323,21 +294,7 @@ pub async fn forward_bidi(
         Ok(copied)
     };
 
-    let (upload, download) = tokio::join!(upload, download);
-    outcome(upload, download)
-}
-
-/// Reports the first real failure of the two directions, if either had one.
-///
-/// A direction that stopped because the *other* one failed is not itself a failure: the failure
-/// that caused it is already in the other result.
-fn outcome(upload: Result<u64, Stop>, download: Result<u64, Stop>) -> io::Result<()> {
-    for result in [upload, download] {
-        let Err(Stop::Failed(err)) = result else {
-            continue;
-        };
-        return Err(err);
-    }
+    tokio::try_join!(upload, download)?;
     Ok(())
 }
 
@@ -618,27 +575,6 @@ mod tests {
         })
         .await
         .expect("configured stream limit scenario timed out");
-    }
-
-    /// A real `EINTR` off the TCP socket has the same kind the abort sentinel used to have.
-    /// `tokio::net::TcpStream` does not retry `EINTR`, so treating the kind as the sentinel
-    /// turned a cut connection into a reported success. Only [`Stop::Aborted`] may be silent.
-    #[test]
-    fn a_genuine_interrupted_error_is_not_swallowed() {
-        let interrupted = io::Error::new(io::ErrorKind::Interrupted, "EINTR from the socket");
-        let err = outcome(Err(Stop::Failed(interrupted)), Ok(0))
-            .expect_err("a real EINTR was reported as a clean close");
-        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
-
-        assert!(
-            outcome(Err(Stop::Aborted), Ok(0)).is_ok(),
-            "an abort was reported as a failure"
-        );
-        assert!(
-            outcome(Ok(0), Err(Stop::Aborted)).is_ok(),
-            "an abort was reported as a failure"
-        );
-        assert!(outcome(Ok(0), Ok(0)).is_ok());
     }
 
     /// [`PathWatch`] stores a [`PathKind`] as a raw `u8`, so every variant has to survive the

@@ -7,4 +7,3 @@ edition = "2024"
 futures-util = { workspace = true }
 iroh = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
