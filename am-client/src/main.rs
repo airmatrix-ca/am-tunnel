@@ -1,6 +1,6 @@
 //! Maps ports served by an `am-server` onto local TCP listeners.
 
-use std::{net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
+use std::{cell::Cell, net::SocketAddr, rc::Rc, str::FromStr, time::Duration};
 
 use am_proto::{
     ALPN, CLOSE_UNAUTHORISED, PathKind, PathWatch, STREAM_OPEN, STREAM_QUERY,
@@ -16,7 +16,7 @@ use iroh::{
 use n0_error::{Result, StdResultExt, bail_any};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Mutex, Semaphore},
+    sync::Mutex,
     time::{sleep, timeout},
 };
 use tokio_util::task::TaskTracker;
@@ -63,6 +63,42 @@ struct Mapping {
     remote: u16,
 }
 
+/// Single-threaded admission control for active forwards.
+#[derive(Clone)]
+struct ForwardSlots {
+    available: Rc<Cell<usize>>,
+}
+
+impl ForwardSlots {
+    fn new(limit: usize) -> Self {
+        Self {
+            available: Rc::new(Cell::new(limit)),
+        }
+    }
+
+    fn try_acquire(&self) -> Option<ForwardSlot> {
+        let available = self.available.get();
+        if available == 0 {
+            return None;
+        }
+        self.available.set(available - 1);
+        Some(ForwardSlot {
+            available: self.available.clone(),
+        })
+    }
+}
+
+/// Returns one forwarding slot even when its task is cancelled or panics.
+struct ForwardSlot {
+    available: Rc<Cell<usize>>,
+}
+
+impl Drop for ForwardSlot {
+    fn drop(&mut self) {
+        self.available.set(self.available.get() + 1);
+    }
+}
+
 impl FromStr for Mapping {
     type Err = String;
 
@@ -84,12 +120,18 @@ impl FromStr for Mapping {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn join_entry(args: JoinArgs) -> Result<()> {
+    let runtime = tokio::runtime::LocalRuntime::new().expect("Runtime is supported on OS");
+    // Note: we use spawn_local and then block on the task primarly as an optimization here.
+    let task = runtime.spawn_local(join(args));
+    runtime.block_on(task).expect("Join Paniced")
+}
+
+fn main() {
     let logger = kvlog::spawn_collector_from_env(Some("am-client"), true);
     let args = Args::parse();
     let result = match args.command {
-        Command::Join(args) => join(args).await,
+        Command::Join(args) => join_entry(args),
         Command::Keygen => {
             keygen();
             Ok(())
@@ -131,13 +173,13 @@ async fn join(args: JoinArgs) -> Result<()> {
         .transport_config(transport_config(0))
         .bind()
         .await?;
-    let tunnel = Arc::new(Tunnel {
+    let tunnel = Rc::new(Tunnel {
         endpoint,
         server: args.key,
         connection: Mutex::new(None),
         forwards_running: TaskTracker::new(),
     });
-    let forward_slots = Arc::new(Semaphore::new(FORWARD_LIMIT));
+    let forward_slots = ForwardSlots::new(FORWARD_LIMIT);
 
     let available = query(&tunnel).await?;
     let mut missing = Vec::new();
@@ -163,7 +205,9 @@ async fn join(args: JoinArgs) -> Result<()> {
         );
         let tunnel = tunnel.clone();
         let forward_slots = forward_slots.clone();
-        tokio::spawn(async move { listen(tunnel, listener, mapping.remote, forward_slots).await });
+        tokio::task::spawn_local(async move {
+            listen(tunnel, listener, mapping.remote, forward_slots).await
+        });
     }
 
     tokio::signal::ctrl_c().await.anyerr()?;
@@ -243,10 +287,10 @@ fn unauthorised(connection: &Connection) -> bool {
 }
 
 async fn listen(
-    tunnel: Arc<Tunnel>,
+    tunnel: Rc<Tunnel>,
     listener: TcpListener,
     remote: u16,
-    forward_slots: Arc<Semaphore>,
+    forward_slots: ForwardSlots,
 ) {
     loop {
         let (tcp, peer) = match listener.accept().await {
@@ -258,9 +302,9 @@ async fn listen(
             }
         };
         tcp.set_nodelay(true).ok();
-        let forward_permit = match forward_slots.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
+        let forward_slot = match forward_slots.try_acquire() {
+            Some(slot) => slot,
+            None => {
                 kvlog::warn!(
                     "local connection refused, forwarding limit reached",
                     peer = %peer,
@@ -273,17 +317,17 @@ async fn listen(
         let forwarding = {
             let tunnel = tunnel.clone();
             async move {
-                let _forward_permit = forward_permit;
+                let _forward_slot = forward_slot;
                 if let Err(err) = open(tunnel, tcp, peer, remote).await {
                     kvlog::warn!("forward failed", peer = %peer, remote = remote, error = %err);
                 }
             }
         };
-        tunnel.forwards_running.spawn(forwarding);
+        tunnel.forwards_running.spawn_local(forwarding);
     }
 }
 
-async fn open(tunnel: Arc<Tunnel>, tcp: TcpStream, peer: SocketAddr, remote: u16) -> Result<()> {
+async fn open(tunnel: Rc<Tunnel>, tcp: TcpStream, peer: SocketAddr, remote: u16) -> Result<()> {
     let mut header = [STREAM_OPEN, 0, 0];
     header[1..].copy_from_slice(&remote.to_be_bytes());
 
