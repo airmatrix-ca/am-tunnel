@@ -3,9 +3,8 @@
 use std::{cell::Cell, net::SocketAddr, rc::Rc, str::FromStr, time::Duration};
 
 use am_proto::{
-    ALPN, CLOSE_UNAUTHORISED, PathKind, PathWatch, STREAM_OPEN, STREAM_QUERY,
-    STREAMS_PER_CONNECTION, decode_ports, forward_bidi, reset_code, reset_reason, transport_config,
-    watch_connection_path,
+    ALPN, CLOSE_UNAUTHORISED, PathKind, PathWatch, STREAM_OPEN, STREAM_QUERY, STREAMS_PER_CONNECTION, decode_ports,
+    forward_bidi, reset_code, reset_reason, transport_config, watch_connection_path,
 };
 use clap::{Parser, Subcommand};
 use iroh::{
@@ -71,9 +70,7 @@ struct ForwardSlots {
 
 impl ForwardSlots {
     fn new(limit: usize) -> Self {
-        Self {
-            available: Rc::new(Cell::new(limit)),
-        }
+        Self { available: Rc::new(Cell::new(limit)) }
     }
 
     fn try_acquire(&self) -> Option<ForwardSlot> {
@@ -82,9 +79,7 @@ impl ForwardSlots {
             return None;
         }
         self.available.set(available - 1);
-        Some(ForwardSlot {
-            available: self.available.clone(),
-        })
+        Some(ForwardSlot { available: self.available.clone() })
     }
 }
 
@@ -150,10 +145,7 @@ fn main() {
 
 fn keygen() {
     let key = SecretKey::generate();
-    println!(
-        "secret key: {}",
-        data_encoding::HEXLOWER.encode(&key.to_bytes())
-    );
+    println!("secret key: {}", data_encoding::HEXLOWER.encode(&key.to_bytes()));
     println!("public key: {}", key.public());
 }
 
@@ -193,9 +185,8 @@ async fn join(args: JoinArgs) -> Result<()> {
     }
 
     for mapping in args.forwards {
-        let listener = TcpListener::bind(mapping.bind)
-            .await
-            .with_std_context(|_| format!("binding {}", mapping.bind))?;
+        let listener =
+            TcpListener::bind(mapping.bind).await.with_std_context(|_| format!("binding {}", mapping.bind))?;
         let local = listener.local_addr().unwrap_or(mapping.bind);
         kvlog::info!(
             "listening",
@@ -205,22 +196,14 @@ async fn join(args: JoinArgs) -> Result<()> {
         );
         let tunnel = tunnel.clone();
         let forward_slots = forward_slots.clone();
-        tokio::task::spawn_local(async move {
-            listen(tunnel, listener, mapping.remote, forward_slots).await
-        });
+        tokio::task::spawn_local(async move { listen(tunnel, listener, mapping.remote, forward_slots).await });
     }
 
     tokio::signal::ctrl_c().await.anyerr()?;
     kvlog::info!("shutting down, draining active forwards");
     tunnel.forwards_running.close();
-    if timeout(SHUTDOWN_DRAIN_TIMEOUT, tunnel.forwards_running.wait())
-        .await
-        .is_err()
-    {
-        kvlog::warn!(
-            "forwards still running at shutdown, cutting them off",
-            forwards = tunnel.forwards_running.len(),
-        );
+    if timeout(SHUTDOWN_DRAIN_TIMEOUT, tunnel.forwards_running.wait()).await.is_err() {
+        kvlog::warn!("forwards still running at shutdown, cutting them off", forwards = tunnel.forwards_running.len(),);
     }
     tunnel.endpoint.close().await;
     Ok(())
@@ -286,12 +269,7 @@ fn unauthorised(connection: &Connection) -> bool {
     close.error_code.into_inner() == u64::from(CLOSE_UNAUTHORISED)
 }
 
-async fn listen(
-    tunnel: Rc<Tunnel>,
-    listener: TcpListener,
-    remote: u16,
-    forward_slots: ForwardSlots,
-) {
+async fn listen(tunnel: Rc<Tunnel>, listener: TcpListener, remote: u16, forward_slots: ForwardSlots) {
     loop {
         let (tcp, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -358,11 +336,7 @@ async fn open(tunnel: Rc<Tunnel>, tcp: TcpStream, peer: SocketAddr, remote: u16)
     let Some(code) = reset_code(&err) else {
         return Err(err).anyerr();
     };
-    kvlog::warn!(
-        "server refused the forward",
-        remote = remote,
-        reason = reset_reason(code)
-    );
+    kvlog::warn!("server refused the forward", remote = remote, reason = reset_reason(code));
     Ok(())
 }
 
@@ -427,10 +401,7 @@ mod tests {
     #[test]
     fn rejects_mappings_that_are_not_bind_local_remote() {
         for text in ["", "9304", "9304:", ":9304", "9304:70000", "host:80:9304"] {
-            assert!(
-                text.parse::<Mapping>().is_err(),
-                "`{text}` was accepted as a port mapping"
-            );
+            assert!(text.parse::<Mapping>().is_err(), "`{text}` was accepted as a port mapping");
         }
     }
 

@@ -21,10 +21,7 @@ use std::{
 use futures_util::StreamExt;
 use iroh::{
     TransportAddr,
-    endpoint::{
-        Connection, PathEvent, QuicTransportConfig, ReadError, RecvStream, SendStream, VarInt,
-        WriteError,
-    },
+    endpoint::{Connection, PathEvent, QuicTransportConfig, ReadError, RecvStream, SendStream, VarInt, WriteError},
 };
 use tokio::{
     io::{AsyncWriteExt, BufReader},
@@ -171,11 +168,7 @@ pub fn watch_connection_path(
 ) -> PathWatch {
     let watch = PathWatch(Arc::new(AtomicU8::new(PathKind::Unknown as u8)));
     let mut events = connection.path_events();
-    let mut selected = connection
-        .paths()
-        .iter()
-        .find(|path| path.is_selected())
-        .map(|path| path.remote_addr().clone());
+    let mut selected = connection.paths().iter().find(|path| path.is_selected()).map(|path| path.remote_addr().clone());
     if let Some(path) = &selected {
         let kind = PathKind::from(path);
         watch.set(kind);
@@ -251,11 +244,7 @@ pub fn decode_ports(bytes: &[u8]) -> Option<Vec<u16>> {
 ///
 /// Each direction is closed on its own, so a half closed TCP connection keeps receiving. An
 /// error in either direction aborts the other.
-pub async fn forward_bidi(
-    tcp: TcpStream,
-    mut recv: RecvStream,
-    mut send: SendStream,
-) -> io::Result<()> {
+pub async fn forward_bidi(tcp: TcpStream, mut recv: RecvStream, mut send: SendStream) -> io::Result<()> {
     let (read, mut write) = tcp.into_split();
     let mut read = BufReader::with_capacity(TCP_READ_BUFFER, read);
 
@@ -331,8 +320,7 @@ mod tests {
             let mut server = Endpoint::builder(iroh::endpoint::presets::N0DisableRelay)
                 .clear_address_lookup()
                 .alpns(vec![ALPN.to_vec()]);
-            let mut client =
-                Endpoint::builder(iroh::endpoint::presets::N0DisableRelay).clear_address_lookup();
+            let mut client = Endpoint::builder(iroh::endpoint::presets::N0DisableRelay).clear_address_lookup();
             if let Some(accepted_streams) = accepted_streams {
                 server = server.transport_config(transport_config(accepted_streams));
                 client = client.transport_config(transport_config(0));
@@ -340,14 +328,8 @@ mod tests {
             let server = server.bind().await.unwrap();
             let client = client.bind().await.unwrap();
             let accept = async { server.accept().await.unwrap().await.unwrap() };
-            let (from_client, from_server) =
-                tokio::join!(client.connect(server.addr(), ALPN), accept);
-            Pair {
-                client,
-                server,
-                from_client: from_client.unwrap(),
-                from_server,
-            }
+            let (from_client, from_server) = tokio::join!(client.connect(server.addr(), ALPN), accept);
+            Pair { client, server, from_client: from_client.unwrap(), from_server }
         }
 
         async fn close(self) {
@@ -376,10 +358,7 @@ mod tests {
     #[test]
     fn rejects_odd_port_list_and_describes_busy_reset() {
         assert_eq!(decode_ports(&[0]), None);
-        assert_eq!(
-            reset_reason(RESET_BUSY),
-            "the server is at its forwarding limit"
-        );
+        assert_eq!(reset_reason(RESET_BUSY), "the server is at its forwarding limit");
         assert_eq!(decode_ports(&[]), Some(Vec::new()));
         assert_eq!(decode_ports(&[1, 2, 3]), None);
     }
@@ -431,10 +410,7 @@ mod tests {
             server_send.reset(VarInt::from_u32(RESET_UNREACHABLE)).ok();
             server_recv.stop(VarInt::from_u32(RESET_UNREACHABLE)).ok();
 
-            let err = forwarding
-                .await
-                .unwrap()
-                .expect_err("the refusal was swallowed");
+            let err = forwarding.await.unwrap().expect_err("the refusal was swallowed");
             assert_eq!(reset_code(&err), Some(RESET_UNREACHABLE));
 
             pair.close().await;
@@ -509,10 +485,7 @@ mod tests {
             peer_tcp.set_linger(Some(Duration::ZERO)).unwrap();
             drop(peer_tcp);
 
-            let err = forwarding
-                .await
-                .unwrap()
-                .expect_err("the abort was reported as success");
+            let err = forwarding.await.unwrap().expect_err("the abort was reported as success");
             assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
 
             pair.close().await;
@@ -537,10 +510,7 @@ mod tests {
             }
 
             let blocked = timeout(Duration::from_millis(500), pair.from_client.open_bi()).await;
-            assert!(
-                blocked.is_err(),
-                "a 101st stream was granted, revisit the stream limits"
-            );
+            assert!(blocked.is_err(), "a 101st stream was granted, revisit the stream limits");
 
             drop(opened);
             pair.close().await;
@@ -565,10 +535,7 @@ mod tests {
             }
 
             let blocked = timeout(Duration::from_millis(500), pair.from_client.open_bi()).await;
-            assert!(
-                blocked.is_err(),
-                "the server granted more than its advertised budget"
-            );
+            assert!(blocked.is_err(), "the server granted more than its advertised budget");
 
             drop(opened);
             pair.close().await;
@@ -582,12 +549,7 @@ mod tests {
     /// without a matching `from_u8` arm would silently read back as `Unknown`.
     #[test]
     fn path_kind_round_trips_through_the_atomic() {
-        let kinds = [
-            PathKind::Unknown,
-            PathKind::P2p,
-            PathKind::Relay,
-            PathKind::Custom,
-        ];
+        let kinds = [PathKind::Unknown, PathKind::P2p, PathKind::Relay, PathKind::Custom];
         let watch = PathWatch(Arc::new(AtomicU8::new(PathKind::Unknown as u8)));
         for kind in kinds {
             watch.set(kind);
@@ -596,11 +558,7 @@ mod tests {
         let mut labels: Vec<&str> = kinds.iter().map(|kind| kind.as_str()).collect();
         labels.sort_unstable();
         labels.dedup();
-        assert_eq!(
-            labels.len(),
-            kinds.len(),
-            "two path kinds log as the same string"
-        );
+        assert_eq!(labels.len(), kinds.len(), "two path kinds log as the same string");
     }
 
     /// The `path` field on every forwarded connection comes from the watch rather than from
@@ -624,11 +582,7 @@ mod tests {
                 kind = watch.kind();
             }
             assert_eq!(kind, PathKind::P2p, "the watch never saw the direct path");
-            assert_eq!(
-                selected.try_recv(),
-                Ok(PathKind::P2p),
-                "the callback did not run"
-            );
+            assert_eq!(selected.try_recv(), Ok(PathKind::P2p), "the callback did not run");
 
             pair.close().await;
         })

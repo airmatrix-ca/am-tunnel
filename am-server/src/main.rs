@@ -11,17 +11,14 @@ use std::{
 };
 
 use am_proto::{
-    ALPN, CLOSE_BUSY, CLOSE_UNAUTHORISED, PathKind, PathWatch, RESET_BUSY, RESET_FORBIDDEN,
-    RESET_PROTOCOL, RESET_UNKNOWN_PORT, RESET_UNREACHABLE, STREAM_OPEN, STREAM_QUERY,
-    STREAMS_PER_CONNECTION, forward_bidi, transport_config, watch_connection_path, write_ports,
+    ALPN, CLOSE_BUSY, CLOSE_UNAUTHORISED, PathKind, PathWatch, RESET_BUSY, RESET_FORBIDDEN, RESET_PROTOCOL,
+    RESET_UNKNOWN_PORT, RESET_UNREACHABLE, STREAM_OPEN, STREAM_QUERY, STREAMS_PER_CONNECTION, forward_bidi,
+    transport_config, watch_connection_path, write_ports,
 };
 use clap::{Parser, Subcommand};
 use iroh::{
     Endpoint, EndpointId, SecretKey,
-    endpoint::{
-        AfterHandshakeOutcome, Connection, EndpointHooks, Incoming, RecvStream, SendStream, VarInt,
-        presets,
-    },
+    endpoint::{AfterHandshakeOutcome, Connection, EndpointHooks, Incoming, RecvStream, SendStream, VarInt, presets},
     protocol::{AcceptError, IncomingFilterOutcome, ProtocolHandler, Router},
 };
 use n0_error::{Result, StdResultExt};
@@ -83,10 +80,7 @@ async fn main() {
 
 fn keygen() {
     let key = SecretKey::generate();
-    println!(
-        "key = \"{}\"",
-        data_encoding::HEXLOWER.encode(&key.to_bytes())
-    );
+    println!("key = \"{}\"", data_encoding::HEXLOWER.encode(&key.to_bytes()));
     println!("# public key: {}", key.public());
 }
 
@@ -110,9 +104,7 @@ async fn serve(path: &Path) -> Result<()> {
     let endpoint = Endpoint::builder(presets::N0)
         .secret_key(config.key)
         .transport_config(transport_config(STREAMS_PER_CONNECTION))
-        .hooks(Admission {
-            server: server.clone(),
-        })
+        .hooks(Admission { server: server.clone() })
         .bind()
         .await?;
 
@@ -144,11 +136,7 @@ async fn serve(path: &Path) -> Result<()> {
             // A retry costs the peer a round trip and, on a direct path, proves it can receive
             // at the address it claims. Refusing outright costs an attacker nothing and lets a
             // spoofed source occupy a slot for the length of a handshake.
-            if incoming.remote_addr_validated() {
-                IncomingFilterOutcome::Reject
-            } else {
-                IncomingFilterOutcome::Retry
-            }
+            if incoming.remote_addr_validated() { IncomingFilterOutcome::Reject } else { IncomingFilterOutcome::Retry }
         }))
         .spawn();
     tokio::signal::ctrl_c().await.anyerr()?;
@@ -307,10 +295,7 @@ impl ProtocolHandler for Handler {
                 client = %id,
                 name = access.name(),
             );
-            connection.close(
-                VarInt::from_u32(CLOSE_BUSY),
-                b"client connection limit reached",
-            );
+            connection.close(VarInt::from_u32(CLOSE_BUSY), b"client connection limit reached");
             return Ok(());
         };
         kvlog::info!("client connected", client = %id, name = access.name());
@@ -362,14 +347,8 @@ impl ProtocolHandler for Handler {
     async fn shutdown(&self) {
         let running = &self.0.forwards_running;
         running.close();
-        if timeout(SHUTDOWN_DRAIN_TIMEOUT, running.wait())
-            .await
-            .is_err()
-        {
-            kvlog::warn!(
-                "forwards still running at shutdown, cutting them off",
-                forwards = running.len(),
-            );
+        if timeout(SHUTDOWN_DRAIN_TIMEOUT, running.wait()).await.is_err() {
+            kvlog::warn!("forwards still running at shutdown, cutting them off", forwards = running.len(),);
         }
     }
 }
@@ -518,10 +497,7 @@ mod tests {
                 (80, "127.0.0.1:8080".parse().unwrap()),
                 (81, "127.0.0.1:8081".parse().unwrap()),
             ]),
-            clients: clients
-                .into_iter()
-                .map(|c| Arc::new(Client::new(c)))
-                .collect(),
+            clients: clients.into_iter().map(|c| Arc::new(Client::new(c))).collect(),
             allow_anonymous,
             connection_slots: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
             stream_slots: Arc::new(Semaphore::new(STREAM_LIMIT)),
@@ -531,14 +507,7 @@ mod tests {
 
     fn client(allow: Option<Vec<u16>>) -> (EndpointId, config::Client) {
         let id = SecretKey::generate().public();
-        (
-            id,
-            config::Client {
-                name: "alice".to_string(),
-                id,
-                allow,
-            },
-        )
+        (id, config::Client { name: "alice".to_string(), id, allow })
     }
 
     #[test]
@@ -621,16 +590,9 @@ mod tests {
 
         let mut held = Vec::new();
         for _ in 0..CLIENT_CONNECTION_LIMIT {
-            held.push(
-                access
-                    .take_slot(Slot::Connection)
-                    .expect("within the client's own limit"),
-            );
+            held.push(access.take_slot(Slot::Connection).expect("within the client's own limit"));
         }
-        assert!(
-            access.take_slot(Slot::Connection).is_err(),
-            "a client took more connections than its own limit"
-        );
+        assert!(access.take_slot(Slot::Connection).is_err(), "a client took more connections than its own limit");
         assert_eq!(
             server.connection_slots.available_permits(),
             CONNECTION_LIMIT,
@@ -638,10 +600,7 @@ mod tests {
         );
 
         drop(held);
-        assert!(
-            access.take_slot(Slot::Connection).is_ok(),
-            "slots were not returned"
-        );
+        assert!(access.take_slot(Slot::Connection).is_ok(), "slots were not returned");
     }
 
     /// Anonymous clients are bounded only by the server wide slots. A per-identity budget would
@@ -664,18 +623,12 @@ mod tests {
         let listed = SecretKey::generate();
         let server = Arc::new(server(
             false,
-            vec![config::Client {
-                name: "alice".to_string(),
-                id: listed.public(),
-                allow: None,
-            }],
+            vec![config::Client { name: "alice".to_string(), id: listed.public(), allow: None }],
         ));
         let endpoint = Endpoint::builder(presets::N0DisableRelay)
             .clear_address_lookup()
             .alpns(vec![ALPN.to_vec()])
-            .hooks(Admission {
-                server: server.clone(),
-            })
+            .hooks(Admission { server: server.clone() })
             .bind()
             .await
             .unwrap();
@@ -685,17 +638,10 @@ mod tests {
             async move { endpoint.accept().await.unwrap().await.map(|_| ()) }
         });
 
-        let stranger = Endpoint::builder(presets::N0DisableRelay)
-            .clear_address_lookup()
-            .bind()
-            .await
-            .unwrap();
+        let stranger = Endpoint::builder(presets::N0DisableRelay).clear_address_lookup().bind().await.unwrap();
         let refused = stranger.connect(endpoint.addr(), ALPN).await.unwrap();
 
-        assert!(
-            accepting.await.unwrap().is_err(),
-            "`accept` was handed a rejected connection"
-        );
+        assert!(accepting.await.unwrap().is_err(), "`accept` was handed a rejected connection");
 
         // The close races the handshake, so the client learns about it from its first query
         // rather than from `connect`. This is the signal `am-client` reports to the user.
@@ -707,9 +653,7 @@ mod tests {
         };
         let query: Result<Vec<u8>> = timeout(ONLINE_TIMEOUT, query).await.unwrap();
         assert!(query.is_err(), "an unlisted client got a query reply");
-        let Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) =
-            refused.close_reason()
-        else {
+        let Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) = refused.close_reason() else {
             panic!("an unlisted client was not closed out");
         };
         assert_eq!(close.error_code.into_inner(), u64::from(CLOSE_UNAUTHORISED));

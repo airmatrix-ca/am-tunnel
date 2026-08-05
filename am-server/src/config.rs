@@ -54,8 +54,7 @@ pub struct Client {
 ///
 /// Returns every parse error found, one per line, each prefixed with its file position.
 pub fn load(path: &Path) -> Result<Config, AnyError> {
-    let source = std::fs::read_to_string(path)
-        .with_std_context(|_| format!("reading {}", path.display()))?;
+    let source = std::fs::read_to_string(path).with_std_context(|_| format!("reading {}", path.display()))?;
     let mut config = parse(&source, path)?;
     if let Some(warning) = loose_permissions(path) {
         config.warnings.push(warning);
@@ -112,11 +111,7 @@ fn parse(source: &str, path: &Path) -> Result<Config, AnyError> {
 
 fn report(source: &str, path: &Path, error: &Error) -> String {
     let (line, column) = line_column(source, error.span().start as usize);
-    format!(
-        "{}:{line}:{column}: {}",
-        path.display(),
-        error.message_with_path(source)
-    )
+    format!("{}:{line}:{column}: {}", path.display(), error.message_with_path(source))
 }
 
 fn line_column(source: &str, offset: usize) -> (usize, usize) {
@@ -147,10 +142,7 @@ impl<'de> FromToml<'de> for Config {
         let clients = clients.unwrap_or_default();
         empty?;
         if allow_anonymous && !clients.clients.is_empty() {
-            ctx.report_error_at(
-                "allow_anonymous cannot be combined with client entries",
-                item.span(),
-            );
+            ctx.report_error_at("allow_anonymous cannot be combined with client entries", item.span());
             return Err(Failed);
         }
         // An `allow` naming a port with no forward is safe but pointless, and it is almost
@@ -166,13 +158,7 @@ impl<'de> FromToml<'de> for Config {
                  which has no forward and so grants nothing"
             ));
         }
-        Ok(Config {
-            key,
-            forwards: forwards.0,
-            allow_anonymous,
-            clients: clients.clients,
-            warnings,
-        })
+        Ok(Config { key, forwards: forwards.0, allow_anonymous, clients: clients.clients, warnings })
     }
 }
 
@@ -180,8 +166,7 @@ fn secret_key(item: &Item<'_>) -> Result<SecretKey, Error> {
     let Some(text) = item.as_str() else {
         return Err(Error::custom_at("expected a secret key string", item));
     };
-    SecretKey::from_str(text)
-        .map_err(|err| Error::custom_at(format!("invalid secret key, {err}"), item))
+    SecretKey::from_str(text).map_err(|err| Error::custom_at(format!("invalid secret key, {err}"), item))
 }
 
 struct Forwards(BTreeMap<u16, SocketAddr>);
@@ -199,14 +184,8 @@ impl<'de> FromToml<'de> for Forwards {
                 failed = true;
                 continue;
             };
-            let Some(address) = value
-                .as_str()
-                .and_then(|text| text.parse::<SocketAddr>().ok())
-            else {
-                ctx.report_error_at(
-                    "expected a socket address such as \"127.0.0.1:8080\"",
-                    value.span(),
-                );
+            let Some(address) = value.as_str().and_then(|text| text.parse::<SocketAddr>().ok()) else {
+                ctx.report_error_at("expected a socket address such as \"127.0.0.1:8080\"", value.span());
                 failed = true;
                 continue;
             };
@@ -234,10 +213,7 @@ impl<'de> FromToml<'de> for Clients {
         let Value::Table(table) = item.value() else {
             return Err(ctx.report_expected_but_found(&"a table of clients", item));
         };
-        let mut parsed = Clients {
-            clients: Vec::with_capacity(table.len()),
-            allowed: Vec::new(),
-        };
+        let mut parsed = Clients { clients: Vec::with_capacity(table.len()), allowed: Vec::new() };
         let mut ids = HashSet::with_capacity(table.len());
         let mut failed = false;
         for (key, value) in table.entries() {
@@ -246,17 +222,12 @@ impl<'de> FromToml<'de> for Clients {
                 continue;
             };
             if !ids.insert(client.id) {
-                ctx.report_error_at(
-                    "this client public key is configured more than once",
-                    key.span,
-                );
+                ctx.report_error_at("this client public key is configured more than once", key.span);
                 failed = true;
                 continue;
             }
             for allowed in allowed {
-                parsed
-                    .allowed
-                    .push((client.name.clone(), allowed.value, allowed.span));
+                parsed.allowed.push((client.name.clone(), allowed.value, allowed.span));
             }
             parsed.clients.push(client);
         }
@@ -268,11 +239,7 @@ impl<'de> FromToml<'de> for Clients {
 }
 
 impl Client {
-    fn parse<'de>(
-        ctx: &mut Context<'de>,
-        name: &str,
-        item: &Item<'de>,
-    ) -> Result<(Client, Vec<Spanned<u16>>), Failed> {
+    fn parse<'de>(ctx: &mut Context<'de>, name: &str, item: &Item<'de>) -> Result<(Client, Vec<Spanned<u16>>), Failed> {
         let mut table = item.table_helper(ctx)?;
         let id = table.required_mapped("key", endpoint_id);
         let allow = table.optional::<Vec<Spanned<u16>>>("allow");
@@ -293,8 +260,7 @@ fn endpoint_id(item: &Item<'_>) -> Result<EndpointId, Error> {
     let Some(text) = item.as_str() else {
         return Err(Error::custom_at("expected a public key string", item));
     };
-    EndpointId::from_str(text)
-        .map_err(|err| Error::custom_at(format!("invalid public key, {err}"), item))
+    EndpointId::from_str(text).map_err(|err| Error::custom_at(format!("invalid public key, {err}"), item))
 }
 
 #[cfg(test)]
@@ -307,33 +273,21 @@ mod tests {
 
     #[test]
     fn anonymous_access_requires_explicit_opt_in() {
-        let source = format!(
-            "key = \"{}\"\n[forward]\n\"80\" = \"127.0.0.1:8080\"\n",
-            key()
-        );
+        let source = format!("key = \"{}\"\n[forward]\n\"80\" = \"127.0.0.1:8080\"\n", key());
         let config = parse(&source, Path::new("test.toml")).unwrap();
         assert!(!config.allow_anonymous);
 
-        let source = format!(
-            "key = \"{}\"\nallow_anonymous = true\n[forward]\n\"80\" = \"127.0.0.1:8080\"\n",
-            key()
-        );
+        let source = format!("key = \"{}\"\nallow_anonymous = true\n[forward]\n\"80\" = \"127.0.0.1:8080\"\n", key());
         let config = parse(&source, Path::new("test.toml")).unwrap();
         assert!(config.allow_anonymous);
     }
 
     #[test]
     fn rejects_ports_with_duplicate_numeric_values() {
-        let source = format!(
-            "key = \"{}\"\n[forward]\n\"80\" = \"127.0.0.1:8080\"\n\"080\" = \"127.0.0.1:8081\"\n",
-            key()
-        );
+        let source =
+            format!("key = \"{}\"\n[forward]\n\"80\" = \"127.0.0.1:8080\"\n\"080\" = \"127.0.0.1:8081\"\n", key());
         let error = parse(&source, Path::new("test.toml")).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("port is configured more than once")
-        );
+        assert!(error.to_string().contains("port is configured more than once"));
     }
 
     #[test]
@@ -344,11 +298,7 @@ mod tests {
             key()
         );
         let error = parse(&source, Path::new("test.toml")).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("client public key is configured more than once")
-        );
+        assert!(error.to_string().contains("client public key is configured more than once"));
     }
 
     /// An `allow` entry naming a port with no forward is almost always a typo. It stays
@@ -388,10 +338,6 @@ mod tests {
             key()
         );
         let error = parse(&source, Path::new("test.toml")).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("allow_anonymous cannot be combined")
-        );
+        assert!(error.to_string().contains("allow_anonymous cannot be combined"));
     }
 }
