@@ -27,7 +27,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     time::timeout,
 };
-use tokio_util::task::TaskTracker;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -99,6 +99,8 @@ async fn serve(path: &Path) -> Result<()> {
         allow_anonymous: config.allow_anonymous,
         connection_slots: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
         stream_slots: Arc::new(Semaphore::new(STREAM_LIMIT)),
+        stop_accepting_streams: CancellationToken::new(),
+        stream_acceptors: TaskTracker::new(),
         forwards_running: TaskTracker::new(),
     });
     let endpoint = Endpoint::builder(presets::N0)
@@ -153,6 +155,10 @@ struct Server {
     allow_anonymous: bool,
     connection_slots: Arc<Semaphore>,
     stream_slots: Arc<Semaphore>,
+    /// Signals every established connection to stop accepting new streams.
+    stop_accepting_streams: CancellationToken,
+    /// Connection handlers currently able to admit streams.
+    stream_acceptors: TaskTracker,
     /// Forwards currently copying bytes, so shutdown can wait for them.
     forwards_running: TaskTracker,
 }
@@ -281,6 +287,10 @@ struct Handler(Arc<Server>);
 impl ProtocolHandler for Handler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let server = &self.0;
+        let _acceptor = server.stream_acceptors.token();
+        if server.stop_accepting_streams.is_cancelled() {
+            return Ok(());
+        }
         let id = connection.remote_id();
         let Ok(_connection_permit) = server.connection_slots.clone().try_acquire_owned() else {
             kvlog::warn!("connection refused, server connection limit reached", client = %id);
@@ -302,7 +312,12 @@ impl ProtocolHandler for Handler {
         let path = watch_path(&connection, id);
 
         loop {
-            let (send, recv) = match connection.accept_bi().await {
+            let accepted = tokio::select! {
+                biased;
+                _ = server.stop_accepting_streams.cancelled() => return Ok(()),
+                accepted = connection.accept_bi() => accepted,
+            };
+            let (send, recv) = match accepted {
                 Ok(streams) => streams,
                 Err(err) => {
                     kvlog::info!("client disconnected", client = %id, reason = %err);
@@ -345,7 +360,11 @@ impl ProtocolHandler for Handler {
 
     /// Lets forwards that are mid-copy finish before the endpoint tears their streams down.
     async fn shutdown(&self) {
-        let running = &self.0.forwards_running;
+        let server = &self.0;
+        server.stop_accepting_streams.cancel();
+        server.stream_acceptors.close();
+        server.stream_acceptors.wait().await;
+        let running = &server.forwards_running;
         running.close();
         if timeout(SHUTDOWN_DRAIN_TIMEOUT, running.wait()).await.is_err() {
             kvlog::warn!("forwards still running at shutdown, cutting them off", forwards = running.len(),);
@@ -501,6 +520,8 @@ mod tests {
             allow_anonymous,
             connection_slots: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
             stream_slots: Arc::new(Semaphore::new(STREAM_LIMIT)),
+            stop_accepting_streams: CancellationToken::new(),
+            stream_acceptors: TaskTracker::new(),
             forwards_running: TaskTracker::new(),
         }
     }
@@ -660,5 +681,75 @@ mod tests {
 
         stranger.close().await;
         endpoint.close().await;
+    }
+
+    #[tokio::test]
+    async fn handler_shutdown_stops_established_stream_acceptors_before_draining() {
+        timeout(ONLINE_TIMEOUT, async {
+            let server = Arc::new(server(true, Vec::new()));
+            let endpoint = Endpoint::builder(presets::N0DisableRelay)
+                .clear_address_lookup()
+                .alpns(vec![ALPN.to_vec()])
+                .bind()
+                .await
+                .unwrap();
+            let peer = Endpoint::builder(presets::N0DisableRelay).clear_address_lookup().bind().await.unwrap();
+            let accepting = async { endpoint.accept().await.unwrap().await.unwrap() };
+            let (from_peer, from_server) = tokio::join!(peer.connect(endpoint.addr(), ALPN), accepting);
+            let from_peer = from_peer.unwrap();
+
+            let handler = Handler(server.clone());
+            let serving = tokio::spawn(async move { handler.accept(from_server).await.unwrap() });
+            for _ in 0..100 {
+                if server.stream_acceptors.len() == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(server.stream_acceptors.len(), 1, "the connection never began accepting streams");
+
+            Handler(server.clone()).shutdown().await;
+            serving.await.unwrap();
+            assert!(server.stream_acceptors.is_closed());
+            assert_eq!(server.stream_acceptors.len(), 0);
+            assert!(server.forwards_running.is_closed());
+            assert_eq!(server.forwards_running.len(), 0);
+
+            drop(from_peer);
+            peer.close().await;
+            endpoint.close().await;
+        })
+        .await
+        .expect("handler shutdown scenario timed out");
+    }
+
+    #[tokio::test]
+    async fn handler_shutdown_waits_for_an_active_forward() {
+        timeout(ONLINE_TIMEOUT, async {
+            let server = Arc::new(server(true, Vec::new()));
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+            server.forwards_running.spawn(async move {
+                started_tx.send(()).ok();
+                release_rx.await.ok();
+            });
+            started_rx.await.unwrap();
+
+            let mut shutting_down = tokio::spawn({
+                let server = server.clone();
+                async move { Handler(server).shutdown().await }
+            });
+            assert!(
+                timeout(Duration::from_millis(50), &mut shutting_down).await.is_err(),
+                "shutdown returned while a forward was still active"
+            );
+            release_tx.send(()).unwrap();
+            timeout(ONLINE_TIMEOUT, shutting_down).await.unwrap().unwrap();
+
+            assert!(server.forwards_running.is_closed());
+            assert_eq!(server.forwards_running.len(), 0);
+        })
+        .await
+        .expect("forward drain scenario timed out");
     }
 }

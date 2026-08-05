@@ -24,3 +24,4 @@ tokio-util = { version = "0.7", features = ["rt"] }
 toml-spanner = "1.0.3"
 data-encoding = "2"
 futures-util = "0.3"
+bytes = "1"

@@ -11,20 +11,21 @@
 //! A server that will not serve a stream resets it with one of the `RESET_` codes.
 
 use std::{
-    io,
+    io::{self, IoSlice},
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
     },
 };
 
+use bytes::{Buf, Bytes, BytesMut};
 use futures_util::StreamExt;
 use iroh::{
     TransportAddr,
     endpoint::{Connection, PathEvent, QuicTransportConfig, ReadError, RecvStream, SendStream, VarInt, WriteError},
 };
 use tokio::{
-    io::{AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
 
@@ -45,6 +46,15 @@ pub const STREAMS_PER_CONNECTION: u32 = 128;
 /// QUIC defaults this to `VarInt::MAX`, which leaves the memory a peer can make the other side
 /// buffer bounded only by the stream count.
 pub const RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
+
+/// Flow control window granted to the peer on each individual stream.
+///
+/// The connection-wide window remains the hard memory bound, while this value lets one TCP
+/// forward use enough of it to avoid stalling on higher-latency paths.
+pub const STREAM_RECEIVE_WINDOW: u32 = 4 * 1024 * 1024;
+
+/// Maximum amount of stream data retained locally while waiting for acknowledgement.
+pub const SEND_WINDOW: u64 = RECEIVE_WINDOW as u64;
 
 /// Stream kind asking which ports the client may open.
 pub const STREAM_QUERY: u8 = 0;
@@ -73,11 +83,14 @@ pub const CLOSE_UNAUTHORISED: u32 = 403;
 /// Connection close code for a server already holding as many connections as it will.
 pub const CLOSE_BUSY: u32 = 503;
 
-/// Buffer one direction of [`forward_bidi`] reads TCP into before writing it to QUIC.
-///
-/// `tokio::io::copy` is hardcoded to 8 KiB, which is small against a stream window measured in
-/// megabytes.
-const TCP_READ_BUFFER: usize = 64 * 1024;
+/// Allocation shared by a run of owned chunks read from TCP and handed directly to QUIC.
+const TCP_READ_SLAB: usize = 1024 * 1024;
+
+/// Allocate a new slab instead of issuing a TCP read into a very small tail of the old one.
+const MIN_TCP_READ_CAPACITY: usize = 64 * 1024;
+
+/// Number of already-reassembled QUIC chunks gathered for one vectored TCP write.
+const QUIC_READ_BATCH: usize = 32;
 
 /// Builds the QUIC transport configuration for an endpoint.
 ///
@@ -88,7 +101,9 @@ pub fn transport_config(accepted_streams: u32) -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(VarInt::from_u32(accepted_streams))
         .max_concurrent_uni_streams(VarInt::from_u32(0))
+        .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW))
         .receive_window(VarInt::from_u32(RECEIVE_WINDOW))
+        .send_window(SEND_WINDOW)
         .build()
 }
 
@@ -240,34 +255,112 @@ pub fn decode_ports(bytes: &[u8]) -> Option<Vec<u16>> {
     Some(ports)
 }
 
+/// A borrowed batch of owned byte chunks presented as one vectored [`Buf`].
+///
+/// Advancing mutates the underlying [`Bytes`] handles, so partial TCP writes retain only their
+/// unwritten suffixes without copying.
+struct ChunkBatch<'a> {
+    chunks: &'a mut [Bytes],
+    current: usize,
+    remaining: usize,
+}
+
+impl<'a> ChunkBatch<'a> {
+    fn new(chunks: &'a mut [Bytes]) -> Self {
+        let remaining = chunks.iter().map(Bytes::len).sum();
+        let mut batch = Self { chunks, current: 0, remaining };
+        batch.skip_empty();
+        batch
+    }
+
+    fn skip_empty(&mut self) {
+        while self.current < self.chunks.len() && self.chunks[self.current].is_empty() {
+            self.current += 1;
+        }
+    }
+}
+
+impl Buf for ChunkBatch<'_> {
+    fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    fn chunk(&self) -> &[u8] {
+        if self.current == self.chunks.len() { &[] } else { &self.chunks[self.current] }
+    }
+
+    fn advance(&mut self, mut count: usize) {
+        assert!(count <= self.remaining, "cannot advance beyond the chunk batch");
+        self.remaining -= count;
+        while count != 0 {
+            let available = self.chunks[self.current].len();
+            let advanced = count.min(available);
+            Buf::advance(&mut self.chunks[self.current], advanced);
+            count -= advanced;
+            self.skip_empty();
+        }
+    }
+
+    fn chunks_vectored<'a>(&'a self, dst: &mut [IoSlice<'a>]) -> usize {
+        let mut written = 0;
+        for chunk in &self.chunks[self.current..] {
+            if chunk.is_empty() {
+                continue;
+            }
+            let Some(slot) = dst.get_mut(written) else {
+                break;
+            };
+            *slot = IoSlice::new(chunk);
+            written += 1;
+        }
+        written
+    }
+}
+
 /// Copies bytes between a TCP connection and a bidirectional stream until both directions end.
 ///
 /// Each direction is closed on its own, so a half closed TCP connection keeps receiving. An
 /// error in either direction aborts the other.
 pub async fn forward_bidi(tcp: TcpStream, mut recv: RecvStream, mut send: SendStream) -> io::Result<()> {
-    let (read, mut write) = tcp.into_split();
-    let mut read = BufReader::with_capacity(TCP_READ_BUFFER, read);
+    let (mut read, mut write) = tcp.into_split();
 
     let upload = async {
-        match tokio::io::copy_buf(&mut read, &mut send).await {
-            Ok(bytes) => {
-                send.finish().ok();
-                Ok(bytes)
+        let mut copied = 0u64;
+        let mut buffer = BytesMut::with_capacity(TCP_READ_SLAB);
+        loop {
+            if buffer.capacity() < MIN_TCP_READ_CAPACITY {
+                buffer = BytesMut::with_capacity(TCP_READ_SLAB);
             }
-            Err(err) => {
+            let bytes = match read.read_buf(&mut buffer).await {
+                Ok(0) => break,
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    send.reset(VarInt::from_u32(0)).ok();
+                    return Err(err);
+                }
+            };
+            copied += bytes as u64;
+            if let Err(err) = send.write_chunk(buffer.split().freeze()).await {
                 send.reset(VarInt::from_u32(0)).ok();
-                Err(err)
+                return Err(io::Error::from(err));
             }
         }
+        send.finish().ok();
+        Ok(copied)
     };
 
-    // `read_chunk` hands over the bytes quinn already has reassembled, rather than copying them
-    // into a buffer of ours first, and lets a whole run go out in one write.
+    // `read_many_chunks` hands over the bytes QUIC already has reassembled without copying them,
+    // and `ChunkBatch` exposes those allocations to TCP as one vectored write.
     let download = async {
         let mut copied = 0u64;
+        let mut chunks: [Bytes; QUIC_READ_BATCH] = std::array::from_fn(|_| Bytes::new());
         loop {
-            let result = match recv.read_chunk(usize::MAX).await {
-                Ok(Some(chunk)) => write.write_all(&chunk).await.map(|()| chunk.len()),
+            let result = match recv.read_many_chunks(&mut chunks).await {
+                Ok(Some(count)) => {
+                    let bytes = chunks[..count].iter().map(Bytes::len).sum::<usize>();
+                    let mut batch = ChunkBatch::new(&mut chunks[..count]);
+                    write.write_all_buf(&mut batch).await.map(|()| bytes)
+                }
                 Ok(None) => break,
                 Err(err) => Err(io::Error::from(err)),
             };
@@ -291,11 +384,63 @@ pub async fn forward_bidi(tcp: TcpStream, mut recv: RecvStream, mut send: SendSt
 mod tests {
     use super::*;
     use iroh::{Endpoint, endpoint::Connection};
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
     use tokio::{
-        io::AsyncReadExt,
+        io::{AsyncReadExt, AsyncWrite},
         net::TcpListener,
         time::{Duration, timeout},
     };
+
+    struct VectoredWriter {
+        bytes: Vec<u8>,
+        max_write: usize,
+        scalar_writes: usize,
+        vectored_writes: usize,
+    }
+
+    impl AsyncWrite for VectoredWriter {
+        fn poll_write(mut self: Pin<&mut Self>, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+            self.scalar_writes += 1;
+            let written = buf.len().min(self.max_write);
+            self.bytes.extend_from_slice(&buf[..written]);
+            Poll::Ready(Ok(written))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            self.vectored_writes += 1;
+            let mut remaining = self.max_write;
+            let mut written = 0;
+            for buf in bufs {
+                let take = buf.len().min(remaining);
+                self.bytes.extend_from_slice(&buf[..take]);
+                written += take;
+                remaining -= take;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            Poll::Ready(Ok(written))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+    }
 
     /// A connected pair of loopback-only endpoints, and their two ends of one connection.
     struct Pair {
@@ -364,6 +509,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chunk_batches_use_vectored_writes_and_survive_partial_progress() {
+        let mut chunks =
+            [Bytes::from_static(b"ab"), Bytes::new(), Bytes::from_static(b"cdef"), Bytes::from_static(b"gh")];
+        let mut batch = ChunkBatch::new(&mut chunks);
+        let mut writer = VectoredWriter { bytes: Vec::new(), max_write: 3, scalar_writes: 0, vectored_writes: 0 };
+
+        writer.write_all_buf(&mut batch).await.unwrap();
+
+        assert_eq!(writer.bytes, b"abcdefgh");
+        assert_eq!(writer.scalar_writes, 0);
+        assert!(writer.vectored_writes >= 3, "partial writes did not exercise batch advancement");
+        assert_eq!(batch.remaining(), 0);
+    }
+
+    #[tokio::test]
     async fn forwards_bytes_and_half_closes_in_both_directions() {
         timeout(Duration::from_secs(10), async {
             let pair = Pair::new().await;
@@ -422,7 +582,7 @@ mod tests {
     /// Payloads far larger than the copy buffer must survive intact in both directions at once.
     #[tokio::test]
     async fn forwards_payloads_larger_than_the_copy_buffer() {
-        const SIZE: usize = 1 << 20;
+        const SIZE: usize = TCP_READ_SLAB * 2 + 123;
 
         timeout(Duration::from_secs(30), async {
             let pair = Pair::new().await;
@@ -542,6 +702,35 @@ mod tests {
         })
         .await
         .expect("configured stream limit scenario timed out");
+    }
+
+    /// The aggregate window must not leave an individual TCP forward stuck at noq's smaller
+    /// default stream window. Filling the configured credit succeeds without an application read;
+    /// the byte beyond it remains blocked until the receiver consumes something.
+    #[tokio::test]
+    async fn one_stream_can_use_its_configured_four_mebibyte_window() {
+        timeout(Duration::from_secs(30), async {
+            let pair = Pair::configured().await;
+
+            let (mut send, recv) = pair.from_client.open_bi().await.unwrap();
+            send.write_all(&[0]).await.unwrap();
+            let (server_send, server_recv) = pair.from_server.accept_bi().await.unwrap();
+
+            let remaining_credit = vec![0; STREAM_RECEIVE_WINDOW as usize - 1];
+            timeout(Duration::from_secs(10), send.write_all(&remaining_credit))
+                .await
+                .expect("the configured stream window was not granted")
+                .unwrap();
+            assert!(
+                timeout(Duration::from_millis(500), send.write_all(&[0])).await.is_err(),
+                "the peer granted more than the configured stream window without reading"
+            );
+
+            drop((send, recv, server_send, server_recv));
+            pair.close().await;
+        })
+        .await
+        .expect("stream window scenario timed out");
     }
 
     /// [`PathWatch`] stores a [`PathKind`] as a raw `u8`, so every variant has to survive the

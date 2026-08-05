@@ -71,6 +71,7 @@ dependencies = [
 name = "am-proto"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "futures-util",
  "iroh",
  "tokio",

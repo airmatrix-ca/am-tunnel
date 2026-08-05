@@ -1,6 +1,6 @@
 //! Maps ports served by an `am-server` onto local TCP listeners.
 
-use std::{cell::Cell, net::SocketAddr, rc::Rc, str::FromStr, time::Duration};
+use std::{cell::Cell, io, net::SocketAddr, rc::Rc, str::FromStr, time::Duration};
 
 use am_proto::{
     ALPN, CLOSE_UNAUTHORISED, PathKind, PathWatch, STREAM_OPEN, STREAM_QUERY, STREAMS_PER_CONNECTION, decode_ports,
@@ -18,6 +18,7 @@ use tokio::{
     sync::Mutex,
     time::{sleep, timeout},
 };
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 const QUERY_LIMIT: usize = (u16::MAX as usize + 1) * 2;
@@ -172,6 +173,8 @@ async fn join(args: JoinArgs) -> Result<()> {
         forwards_running: TaskTracker::new(),
     });
     let forward_slots = ForwardSlots::new(FORWARD_LIMIT);
+    let stop_listening = CancellationToken::new();
+    let listeners_running = TaskTracker::new();
 
     let available = query(&tunnel).await?;
     let mut missing = Vec::new();
@@ -196,11 +199,16 @@ async fn join(args: JoinArgs) -> Result<()> {
         );
         let tunnel = tunnel.clone();
         let forward_slots = forward_slots.clone();
-        tokio::task::spawn_local(async move { listen(tunnel, listener, mapping.remote, forward_slots).await });
+        let stop_listening = stop_listening.clone();
+        listeners_running
+            .spawn_local(async move { listen(tunnel, listener, mapping.remote, forward_slots, stop_listening).await });
     }
 
     tokio::signal::ctrl_c().await.anyerr()?;
     kvlog::info!("shutting down, draining active forwards");
+    stop_listening.cancel();
+    listeners_running.close();
+    listeners_running.wait().await;
     tunnel.forwards_running.close();
     if timeout(SHUTDOWN_DRAIN_TIMEOUT, tunnel.forwards_running.wait()).await.is_err() {
         kvlog::warn!("forwards still running at shutdown, cutting them off", forwards = tunnel.forwards_running.len(),);
@@ -269,13 +277,26 @@ fn unauthorised(connection: &Connection) -> bool {
     close.error_code.into_inner() == u64::from(CLOSE_UNAUTHORISED)
 }
 
-async fn listen(tunnel: Rc<Tunnel>, listener: TcpListener, remote: u16, forward_slots: ForwardSlots) {
+async fn listen(
+    tunnel: Rc<Tunnel>,
+    listener: TcpListener,
+    remote: u16,
+    forward_slots: ForwardSlots,
+    stop: CancellationToken,
+) {
     loop {
-        let (tcp, peer) = match listener.accept().await {
+        let Some(accepted) = accept_until_cancelled(&listener, &stop).await else {
+            return;
+        };
+        let (tcp, peer) = match accepted {
             Ok(accepted) => accepted,
             Err(err) => {
                 kvlog::warn!("accept failed", remote = remote, error = %err);
-                sleep(ACCEPT_ERROR_BACKOFF).await;
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return,
+                    _ = sleep(ACCEPT_ERROR_BACKOFF) => {}
+                }
                 continue;
             }
         };
@@ -299,6 +320,18 @@ async fn listen(tunnel: Rc<Tunnel>, listener: TcpListener, remote: u16, forward_
             }
         };
         tunnel.forwards_running.spawn_local(forwarding);
+    }
+}
+
+/// Accepts one local TCP connection, giving shutdown priority when both events are ready.
+async fn accept_until_cancelled(
+    listener: &TcpListener,
+    stop: &CancellationToken,
+) -> Option<io::Result<(TcpStream, SocketAddr)>> {
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => None,
+        accepted = listener.accept() => Some(accepted),
     }
 }
 
@@ -409,5 +442,21 @@ mod tests {
         let mapping: Mapping = "0:9304".parse().unwrap();
         assert_eq!(mapping.bind, "127.0.0.1:0".parse().unwrap());
         assert_eq!(mapping.remote, 9304);
+    }
+
+    #[tokio::test]
+    async fn listener_cancellation_interrupts_a_pending_accept() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stop = CancellationToken::new();
+        let cancel = {
+            let stop = stop.clone();
+            async move {
+                tokio::task::yield_now().await;
+                stop.cancel();
+            }
+        };
+
+        let ((), accepted) = tokio::join!(cancel, accept_until_cancelled(&listener, &stop));
+        assert!(accepted.is_none(), "the listener accepted work after shutdown");
     }
 }

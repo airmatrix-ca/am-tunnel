@@ -138,6 +138,9 @@ Connection logs distinguish the selected iroh path:
 
 - The client holds one connection to the server and opens a stream per TCP connection. If the
   server restarts, the requests in flight fail and the next one reconnects.
+- The client deliberately runs its connection and forwarding tasks on one thread. This keeps
+  scheduling overhead and latency down for its intended modest-throughput workload; benchmarks for
+  this implementation were better than with a multithreaded client runtime.
 - The port list is checked once, at client start. If the server's forwards change while a client
   is running, that client keeps listening on ports the server no longer serves and each
   connection fails with a logged warning. Restart the client after changing the server config.
@@ -151,8 +154,8 @@ Connection logs distinguish the selected iroh path:
 - The server accepts at most 128 simultaneous client connections and 512 active streams overall,
   and grants each connection at most 128 concurrent streams. That per-connection number is also
   what each client process allows itself in active local forwards, so the two agree and excess
-  work is refused rather than queued. Each side also caps the memory QUIC will buffer on the
-  other's behalf at 16 MiB per connection.
+  work is refused rather than queued. Each stream has a 4 MiB receive window, while each side caps
+  aggregate receive and unacknowledged send data at 16 MiB per connection.
 - Each configured client also has its own budget, 16 connections and 128 streams, so one client
   cannot deny service to the others by reconnecting in a loop or opening every forward at once.
   Anonymous clients share only the server-wide limits, since a fresh identity costs an attacker
@@ -166,3 +169,6 @@ Connection logs distinguish the selected iroh path:
   config file other accounts can read, but starts either way.
 - Nagle's algorithm is disabled on both TCP hops, so interactive protocols are not delayed
   waiting for the peer's ACK.
+- The forwarding paths avoid intermediate payload copies where the APIs permit it: TCP reads are
+  handed to iroh as owned byte chunks, and already-reassembled QUIC chunks are written to TCP in
+  vectored batches without waiting for a batch to fill.
