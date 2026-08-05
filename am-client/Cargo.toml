@@ -4,12 +4,13 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-am-proto = { workspace = true }
-clap = { workspace = true }
-data-encoding = { workspace = true }
-futures-util = { workspace = true }
-iroh = { workspace = true }
-kvlog = { workspace = true }
-n0-error = { workspace = true }
-tokio = { workspace = true }
-tokio-util = { workspace = true }
+am-proto.workspace = true
+clap.workspace = true
+data-encoding.workspace = true
+futures-util.workspace = true
+iroh.workspace = true
+kvlog.workspace = true
+n0-error.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+mimalloc.workspace = true

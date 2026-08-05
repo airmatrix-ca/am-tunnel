@@ -25,3 +25,4 @@ toml-spanner = "1.0.3"
 data-encoding = "2"
 futures-util = "0.3"
 bytes = "1"
+mimalloc = { version = "0.1.52", features = ["override"] }

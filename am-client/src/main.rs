@@ -21,6 +21,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const QUERY_LIMIT: usize = (u16::MAX as usize + 1) * 2;
 const FORWARD_LIMIT: usize = STREAMS_PER_CONNECTION as usize;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(250);
