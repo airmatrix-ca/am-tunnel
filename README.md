@@ -44,8 +44,8 @@ allow_anonymous = true
 am-server serve ./am-server.toml
 ```
 
-The `allow_anonymous` line explicitly opts this example into bearer-key access. Omit it and
-configure client keys for the safer default described below.
+The `allow_anonymous` line explicitly opts this example into open access for anyone who learns the
+server's public identity. Omit it and configure client keys for the safer default described below.
 
 The public key is logged at startup. Give it to clients. Keep the config file readable only by the
 account running the server, since it holds the secret key.
@@ -53,7 +53,7 @@ account running the server, since it holds the secret key.
 ## Joining
 
 ```
-am-client join -d 9304:9304 -d 3821:3821 --key 26a34fb973f2a1d98c3701ba3d3c7ee7696fec5fbcb26722e23fad00b1d91a0f
+am-client join -d 9304:9304 -d 3821:3821 --server 26a34fb973f2a1d98c3701ba3d3c7ee7696fec5fbcb26722e23fad00b1d91a0f
 ```
 
 Each `-d` takes `[BIND:]LOCAL:REMOTE`. `LOCAL` is the port to listen on, `REMOTE` is the port the
@@ -63,7 +63,7 @@ The bind address defaults to `127.0.0.1`. Prefix a different one to share the tu
 of the network:
 
 ```
-am-client join -d 0.0.0.0:8080:9304 --key 26a34fb...
+am-client join -d 0.0.0.0:8080:9304 --server 26a34fb...
 ```
 
 Ports are checked when the client starts, so a port the server will not serve is reported
@@ -93,18 +93,34 @@ key = "abbd231a5221229b6805acac6fdbdb2e85c777ee14e01d43e001bac38df470c6"
 above. Connections from any other key are refused during the handshake.
 
 For a deliberately open server, set `allow_anonymous = true` and do not add any `[client]`
-sections. Anybody holding the server public key may then use every forward. The two modes cannot
-be combined, preventing a client from bypassing its `allow` restrictions with a fresh identity.
+sections. Anyone who learns the server public key may then use every forward. The server key is a
+public endpoint identity, not an access credential. The two modes cannot be combined, preventing
+a client from bypassing its `allow` restrictions with a fresh identity.
 
-A client needs a stable identity to be listed. Generate one and pass it through the environment:
+The client keeps a separate persistent identity for each server. Before adding a client to the
+server configuration, create that identity and print its public key:
 
 ```
-am-client keygen
-AM_SECRET=36f0621c0d7dafb902a23d9b1614a0f4a8281823ddf37be53d3808862986d602 am-client join -d 9304:9304 --key 26a34fb...
+am-client identity --server 26a34fb...
+server public key: 26a34fb...
+client public key: 072797d5...
 ```
 
-Without `AM_SECRET` the client generates a fresh key each run, which works only against a server
-with `allow_anonymous = true`.
+Put the client public key in a `[client.<name>]` section, then join normally:
+
+```
+am-client join -d 9304:9304 --server 26a34fb...
+```
+
+`join` creates the identity itself if necessary, so it is also safe to try joining first; an
+authorization failure reports the exact client public key the server needs. Use `am-client
+identities` to list the server-to-client mapping.
+
+Identity secrets are stored as mode-0600 files under
+`$XDG_CONFIG_HOME/am-client/identities`, or `~/.config/am-client/identities` when
+`XDG_CONFIG_HOME` is unset. Use the global `--identity-dir PATH` option or set
+`AM_CLIENT_IDENTITY_DIR` to select a different location. Back up this directory if the server
+allowlists must survive moving the client to another machine; the secret keys are never printed.
 
 ## Configuration reference
 
@@ -149,8 +165,8 @@ Connection logs distinguish the selected iroh path:
 - Traffic between client and server is encrypted and authenticated by the endpoint keys. Traffic
   between the server and its backends is whatever the backend speaks.
 - Only the server publishes its address to the n0 DNS server. A client is never dialled, so it
-  looks the server up without announcing itself, and a stable `AM_SECRET` does not become a
-  public record of where that client is.
+  looks the server up without announcing itself. Its persistent server-scoped identity does not
+  become a public record of where that client is.
 - The server accepts at most 128 simultaneous client connections and 512 active streams overall,
   and grants each connection at most 128 concurrent streams. That per-connection number is also
   what each client process allows itself in active local forwards, so the two agree and excess

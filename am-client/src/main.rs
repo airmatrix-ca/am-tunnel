@@ -1,5 +1,7 @@
 //! Maps ports served by an `am-server` onto local TCP listeners.
 
+mod identity;
+
 use std::{cell::Cell, io, net::SocketAddr, rc::Rc, str::FromStr, time::Duration};
 
 use am_proto::{
@@ -7,8 +9,9 @@ use am_proto::{
     forward_bidi, reset_code, reset_reason, transport_config, watch_connection_path,
 };
 use clap::{Parser, Subcommand};
+use identity::IdentityStore;
 use iroh::{
-    Endpoint, EndpointId, SecretKey,
+    Endpoint, EndpointId,
     address_lookup::{DnsAddressLookup, PkarrResolver},
     endpoint::{Connection, ConnectionError, RecvStream, SendStream, presets},
 };
@@ -33,6 +36,10 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Parser)]
 #[command(about = "Map ports served by an am-server onto local TCP listeners")]
 struct Args {
+    /// Directory holding one private client identity per server.
+    #[clap(long, global = true, value_name = "PATH")]
+    identity_dir: Option<std::path::PathBuf>,
+
     #[clap(subcommand)]
     command: Command,
 }
@@ -41,22 +48,30 @@ struct Args {
 enum Command {
     /// Join a server and serve the requested port mappings.
     ///
-    /// This client identifies itself with the key in `$AM_SECRET`, or with a fresh key when
-    /// that is unset. A server with a client allowlist only serves keys it lists.
+    /// A private client identity is created on first use and reused for this server.
     Join(JoinArgs),
-    /// Print a fresh secret key and the public key to authorise on the server.
-    Keygen,
+    /// Create or show the client identity to authorise on one server.
+    Identity(ServerArgs),
+    /// List server public keys and the client public key used for each.
+    Identities,
 }
 
 #[derive(Parser)]
 struct JoinArgs {
     /// Public key of the server to join.
-    #[clap(long, short = 'k')]
-    key: EndpointId,
+    #[clap(long)]
+    server: EndpointId,
 
     /// Port mapping to serve, binding 127.0.0.1 by default. Repeat for more than one.
     #[clap(long = "forward", short = 'd', value_name = "[BIND:]LOCAL:REMOTE")]
     forwards: Vec<Mapping>,
+}
+
+#[derive(Parser)]
+struct ServerArgs {
+    /// Public key of the server this identity is for.
+    #[clap(long)]
+    server: EndpointId,
 }
 
 /// A local listener and the server port its connections reach.
@@ -119,23 +134,31 @@ impl FromStr for Mapping {
     }
 }
 
-fn join_entry(args: JoinArgs) -> Result<()> {
+fn join_entry(args: JoinArgs, identities: IdentityStore) -> Result<()> {
     let runtime = tokio::runtime::LocalRuntime::new().expect("Runtime is supported on OS");
     // Note: we use spawn_local and then block on the task primarly as an optimization here.
-    let task = runtime.spawn_local(join(args));
+    let task = runtime.spawn_local(join(args, identities));
     runtime.block_on(task).expect("Join Paniced")
 }
 
 fn main() {
     let logger = kvlog::spawn_collector_from_env(Some("am-client"), true);
     let args = Args::parse();
-    let result = match args.command {
-        Command::Join(args) => join_entry(args),
-        Command::Keygen => {
-            keygen();
+    let result = IdentityStore::discover(args.identity_dir).and_then(|identities| match args.command {
+        Command::Join(args) => join_entry(args, identities),
+        Command::Identity(args) => {
+            let key = identities.get(args.server)?;
+            println!("server public key: {}", args.server);
+            println!("client public key: {}", key.public());
             Ok(())
         }
-    };
+        Command::Identities => {
+            for (server, client) in identities.list()? {
+                println!("{server} -> {client}");
+            }
+            Ok(())
+        }
+    });
     let code = match result {
         Ok(()) => 0,
         Err(err) => {
@@ -147,16 +170,11 @@ fn main() {
     std::process::exit(code);
 }
 
-fn keygen() {
-    let key = SecretKey::generate();
-    println!("secret key: {}", data_encoding::HEXLOWER.encode(&key.to_bytes()));
-    println!("public key: {}", key.public());
-}
-
-async fn join(args: JoinArgs) -> Result<()> {
+async fn join(args: JoinArgs, identities: IdentityStore) -> Result<()> {
     if args.forwards.is_empty() {
         bail_any!("no port mappings given, pass at least one -d LOCAL:REMOTE");
     }
+    let identity = identities.get(args.server)?;
     // `presets::N0` also installs a `PkarrPublisher`. A client sets no ALPNs and is never
     // dialled, so publishing would only put a permanent, world readable record mapping this
     // client's key to its relay and direct addresses on the n0 DNS server. The resolvers stay,
@@ -165,13 +183,13 @@ async fn join(args: JoinArgs) -> Result<()> {
         .clear_address_lookup()
         .address_lookup(PkarrResolver::n0_dns())
         .address_lookup(DnsAddressLookup::n0_dns())
-        .secret_key(secret()?)
+        .secret_key(identity)
         .transport_config(transport_config(0))
         .bind()
         .await?;
     let tunnel = Rc::new(Tunnel {
         endpoint,
-        server: args.key,
+        server: args.server,
         connection: Mutex::new(None),
         forwards_running: TaskTracker::new(),
     });
@@ -220,13 +238,6 @@ async fn join(args: JoinArgs) -> Result<()> {
     Ok(())
 }
 
-fn secret() -> Result<SecretKey> {
-    let Ok(text) = std::env::var("AM_SECRET") else {
-        return Ok(SecretKey::generate());
-    };
-    SecretKey::from_str(&text).std_context("parsing AM_SECRET")
-}
-
 /// Holds the connection to the server, replacing it once it closes.
 struct Tunnel {
     endpoint: Endpoint,
@@ -262,7 +273,10 @@ async fn query(tunnel: &Tunnel) -> Result<Vec<u16>> {
         Ok(body) => body,
         Err(err) => {
             if unauthorised(&connection) {
-                bail_any!("the server has not authorised this client key");
+                bail_any!(
+                    "the server has not authorised client public key {}; add it to a [client.<name>] section",
+                    tunnel.endpoint.id()
+                );
             }
             return Err(err).anyerr();
         }
