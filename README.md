@@ -66,8 +66,22 @@ of the network:
 am-client join -d 0.0.0.0:8080:9304 --server 26a34fb...
 ```
 
-Ports are checked when the client starts, so a port the server will not serve is reported
-immediately rather than on the first connection.
+The listeners bind straight away, but nothing is dialled until a local connection arrives. That
+first connection dials the server, asks which ports it may open, and reports one it will not serve
+as a failure of that forward alone:
+
+```
+WARN the server does not serve every mapped port  served=[9304] missing=[9999]
+WARN forward failed  error=the server does not serve 9999, it serves [9304]  remote=9999
+```
+
+With no forward running for five minutes the connection is closed and the next local connection
+dials again. `--idle-timeout` changes how long that is, taking `30s`, `5m`, `1h` or a plain number
+of seconds, and `0` holds the connection open for the life of the process:
+
+```
+am-client join -d 9304:9304 --server 26a34fb... --idle-timeout 30s
+```
 
 ## Access control
 
@@ -152,14 +166,23 @@ Connection logs distinguish the selected iroh path:
 
 ## Behaviour worth knowing
 
-- The client holds one connection to the server and opens a stream per TCP connection. If the
-  server restarts, the requests in flight fail and the next one reconnects.
+- The client holds one connection to the server and opens a stream per TCP connection. It dials on
+  the first local connection rather than at start-up, and closes the connection once no forward has
+  used it for `--idle-timeout`. If the server restarts, the requests in flight fail and the next one
+  reconnects.
+- A client with nothing to forward therefore costs the server no connection slot, and costs both
+  sides no keep-alive traffic. It stays bound to its UDP socket and its home relay either way, so
+  waking up is a dial rather than a fresh introduction, and the first connection after an idle
+  period usually goes direct immediately.
 - The client deliberately runs its connection and forwarding tasks on one thread. This keeps
   scheduling overhead and latency down for its intended modest-throughput workload; benchmarks for
   this implementation were better than with a multithreaded client runtime.
-- The port list is checked once, at client start. If the server's forwards change while a client
-  is running, that client keeps listening on ports the server no longer serves and each
-  connection fails with a logged warning. Restart the client after changing the server config.
+- The port list is fetched on every dial, so a client that has been idle picks up a server whose
+  forwards have changed. A client holding a live connection does not, and each connection to a port
+  the server has since dropped fails with a logged warning until it reconnects.
+- A dial that wins no connection within 30 seconds gives up rather than leaving the local socket
+  waiting, and further local connections fail immediately for the next 2 seconds rather than each
+  queueing behind a dial of their own.
 - A backend the server cannot reach ends that one tunnelled connection. The client logs the reason
   and keeps serving its listeners.
 - Traffic between client and server is encrypted and authenticated by the endpoint keys. Traffic
