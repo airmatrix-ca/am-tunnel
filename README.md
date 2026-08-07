@@ -20,20 +20,20 @@ Binaries land in `target/release/am-server` and `target/release/am-client`.
 Generate an identity for the server:
 
 ```
-am-server keygen
+am-server keygen ./am-server.identity
 ```
 
 ```
-key = "168747a0ac85e0009ab70b2693ad24f1b74e218904ba505b04e5d3bf858b6037"
-# public key: 26a34fb973f2a1d98c3701ba3d3c7ee7696fec5fbcb26722e23fad00b1d91a0f
+26a34fb973f2a1d98c3701ba3d3c7ee7696fec5fbcb26722e23fad00b1d91a0f
 ```
 
-Put the `key` line in a config file and list the forwards to offer. Each forward has a short public
-name, a private backend target, and an optional description clients can display:
+The command creates a mode-0600 private-key file without overwriting an existing one, and prints
+the public endpoint ID clients dial. Keep the identity file private and backed up.
+
+In a config file, list the forwards to offer. Each forward has a short public name, a private
+backend target, and an optional description clients can display:
 
 ```toml
-key = "168747a0ac85e0009ab70b2693ad24f1b74e218904ba505b04e5d3bf858b6037"
-
 [forward.admin-http]
 target = "192.168.0.2:3249"
 info = "HTTP endpoint of the Admin interface for the system controller."
@@ -43,17 +43,17 @@ target = "127.0.0.1:44"
 
 [client.alice]
 token = "072797d5b7c76dacf8200e24037b993f1673ab0e24cd949e7d9f19f4423d3329"
+allow = "*"
 ```
 
 ```
-am-server serve ./am-server.toml
+am-server serve --identity ./am-server.identity ./am-server.toml
 ```
 
 Every client must have its pairing token listed in a `[client]` section. The access-control
 section below explains how to create a pairing key and restrict it to selected forwards.
 
-The public key is logged at startup. Give it to clients. Keep the config file readable only by the
-account running the server, since it holds the secret key.
+The public key is also logged at startup. Give it to clients; never distribute the identity file.
 
 ## Joining
 
@@ -86,21 +86,16 @@ am-client join -d 0.0.0.0:8080:admin-http --server 26a34fb...
 ```
 
 The listeners bind straight away, but nothing is dialled until a local connection arrives. That
-first connection dials the server, asks which named forwards it may open, and reports one it will not serve
-as a failure of that forward alone:
+first connection dials the server and asks which named forwards it may open. A mapped name absent
+from the catalog is warned about, but its listener remains available because a reload may add it:
 
 ```
 WARN the server does not serve every mapped forward  available=[`admin-http` (...)] missing=["missing"]
-WARN forward failed  error=the server does not serve `missing` ...  remote=missing
+INFO forward complete  outcome=denied ... forward=missing
 ```
 
-With no forward running for five minutes the connection is closed and the next local connection
-dials again. `--idle-timeout` changes how long that is, taking `30s`, `5m`, `1h` or a plain number
-of seconds, and `0` holds the connection open for the life of the process:
-
-```
-am-client join -d 9304:admin-http --server 26a34fb... --idle-timeout 30s
-```
+Once dialled, the connection is reused for the life of the `join` process. If it closes, the next
+local connection dials and authenticates a replacement.
 
 ## Access control
 
@@ -117,8 +112,6 @@ A client has two separate identities, and only one of them is a credential:
 The server denies every client by default. Add client sections to authorize pairing tokens:
 
 ```toml
-key = "168747a0ac85e0009ab70b2693ad24f1b74e218904ba505b04e5d3bf858b6037"
-
 [forward.admin-http]
 target = "192.168.0.2:3249"
 info = "System controller"
@@ -132,21 +125,21 @@ allow = ["admin-http"]
 
 [client.bob]
 token = "abbd231a5221229b6805acac6fdbdb2e85c777ee14e01d43e001bac38df470c6"
+allow = "*"
 ```
 
-`allow` limits a client to those named forwards. Leave it out and the client gets every forward, as bob does
-above. A connection whose proof names a token that is not listed, or whose signature does not
-verify, is closed as unauthorised without being told which of the two it got wrong. A
-configuration with no `[client]` sections is valid; it just denies everyone, and says so at
-startup.
+`allow` is fail-closed. A list grants exactly those forward names; an omitted or empty value grants
+none. Use `allow = "*"` to grant every current and future forward. A connection whose proof names a
+token that is not listed, or whose signature does not verify, is closed as unauthorised without
+being told which of the two it got wrong. A configuration with no `[client]` sections is valid; it
+just denies everyone, and says so at startup.
 
 The client keeps a separate pairing key for each server. Before adding a client to the server
 configuration, create that key and print its token:
 
 ```
 am-client pair --server 26a34fb...
-server public key: 26a34fb...
-pairing token: 072797d5...
+072797d5...
 ```
 
 Put the pairing token in a `[client.<name>]` section, then join normally:
@@ -185,15 +178,13 @@ list. Authorisation is checked after each new stream supplies its complete reque
 an `allow` list or deleting a client stops it opening anything further while what it is already
 forwarding runs to completion.
 
-The server `key` is the one thing a reload cannot change, since the endpoint is already bound to
-that identity. A file that changes it is refused, as is one that fails to parse; both are reported
-with the position of the problem and leave the running configuration in place, so a config saved
-mid-edit cannot take a serving process down.
+The server identity is loaded separately at startup and is not re-read on reload. A configuration
+that fails to parse is reported with the position of the problem and leaves the running
+configuration in place, so a config saved mid-edit cannot take a serving process down.
 
-A client holding a live connection does not see a *newly added* forward until it reconnects,
-because it asks for the catalog once per dial. Forward names it already knows keep working across
-a reload, including retargeted ones: a name holds the same wire ID for the life of the server
-process, and a name that is deleted and later added back regains that same ID.
+A client asks for the catalog once per dial, so its informational view can become stale. OPEN
+requests carry the forward name itself and are authorised against the current configuration,
+however, so an existing connection can use a newly added or retargeted name immediately.
 
 Each reload is reported in the log:
 
@@ -207,22 +198,19 @@ INFO configuration change  change=clients added  names=["alice"]
 
 | Key | Required | Meaning |
 | --- | --- | --- |
-| `key` | yes | Secret key of the server, 64 hex characters from `am-server keygen`. |
 | `forward.<name>.target` | yes | Backend socket address reached through the named forward. |
 | `forward.<name>.info` | no | Human-readable description shown to authorised clients. |
 | `client.<name>.token` | with a `[client]` section | Pairing token of an authorised client. |
-| `client.<name>.allow` | no | Forward names that client may ask for. Defaults to all of them. |
+| `client.<name>.allow` | no | A list of granted names, or `"*"`; omission grants none. |
 
 Every parse error is reported with its position, so one run surfaces the whole list.
 
 Forward names are lowercase ASCII slugs of 1–63 characters. They may contain letters, digits, and
 interior hyphens.
 
-The wire protocol is `am-tunnel/1`. It is not compatible with the `am-tunnel/0` protocol that
-authorized clients by their transport endpoint key, and there is no fallback: a v0 peer fails ALPN
-negotiation outright rather than having its connection interpreted under the wrong rules. Upgrade
-client and server together, and replace each client-level `key` with the `token` reported by
-`am-client pair`.
+The wire protocol is `am-tunnel/1`. The first stream authenticates the persistent client pairing
+key and returns its forward catalog. Each later stream opens a forward by name and receives an
+explicit accepted, denied, or backend-unreachable response before carrying TCP bytes.
 
 ## Running as a service
 
@@ -233,7 +221,8 @@ run it as, and a configuration file only that account can read:
 useradd --system --no-create-home --shell /usr/sbin/nologin am-server
 install -m 0755 target/release/am-server /usr/local/bin/am-server
 install -d -o am-server -g am-server -m 0700 /etc/am-server
-install -o am-server -g am-server -m 0600 am-server.toml /etc/am-server/am-server.toml
+sudo -u am-server /usr/local/bin/am-server keygen /etc/am-server/identity
+install -o am-server -g am-server -m 0640 am-server.toml /etc/am-server/am-server.toml
 install -m 0644 contrib/am-server.service /etc/systemd/system/am-server.service
 systemctl daemon-reload
 systemctl enable --now am-server
@@ -247,7 +236,7 @@ journalctl -u am-server | grep serving
 
 `systemctl reload am-server` re-reads the configuration as described above; the unit's `ExecReload`
 sends `SIGHUP`. Stopping sends `SIGTERM`, which the server treats like Ctrl-C: it stops accepting
-and drains active forwards for up to 10 seconds, which is what `TimeoutStopSec=15s` leaves room for.
+and drains active forwards for up to 10 seconds, within the unit's 30-second stop timeout.
 
 Three things in the unit are load bearing rather than decorative:
 
@@ -276,9 +265,9 @@ Connection logs distinguish the selected iroh path:
 - `relay proxy active` means application traffic is passing through an encrypted iroh relay.
 - A later P2P message shows that a connection initially using a relay successfully migrated to a
   direct path.
-- `proxying TCP connection` identifies each active TCP forwarding attempt. Its `path` field is
-  `p2p`, `relay`, `custom`, or `unknown`. Server-side messages also include the client pairing
-  token, configured client name, requested forward, and backend.
+- `forward complete` records each attempt's outcome, duration, byte counts, and selected path.
+  Server-side messages also include the client pairing token, configured client name when known,
+  and requested forward.
 
 Server logs name a client by two different fields, which are deliberately not interchangeable:
 
@@ -294,22 +283,18 @@ Server logs name a client by two different fields, which are deliberately not in
 
 - The client holds one connection to the server and opens a stream per TCP connection, after the
   first stream that authenticates it. It dials on the first local connection rather than at
-  start-up, and closes the connection once no forward has used it for `--idle-timeout`. If the
-  server restarts, the requests in flight fail and the next one reconnects. One endpoint is bound
-  per `join` or `forwards` process and is reused across reconnects; each reconnect signs a new
-  proof, because a proof is only valid on the connection it was made for.
-- A client with nothing to forward therefore costs the server no connection slot, and costs both
-  sides no keep-alive traffic. It stays bound to its UDP socket and its home relay either way, so
-  waking up is a dial rather than a fresh introduction, and the first connection after an idle
-  period usually goes direct immediately.
+  start-up and then keeps that connection for the life of the process. If the server restarts, the
+  requests in flight fail and the next one reconnects. One endpoint is bound per `join` or
+  `forwards` process and is reused across reconnects; each reconnect signs a new proof, because a
+  proof is only valid on the connection it was made for.
+- A client that has never forwarded anything costs the server no connection slot. After its first
+  dial it keeps one slot so later local connections can reuse the established session immediately.
 - The client deliberately runs its connection and forwarding tasks on one thread. This keeps
   scheduling overhead and latency down for its intended modest-throughput workload; benchmarks for
   this implementation were better than with a multithreaded client runtime.
-- The forward catalog is fetched on every dial, so a client that has been idle picks up a server
-  whose forwards have changed. A client holding a live connection does not see forwards added since
-  it dialled, and each connection to a forward the server has since dropped fails with a logged
-  warning until it reconnects. Names it already knows keep working across a server reload, including
-  retargeted ones, because a name holds its wire ID for the life of the server process.
+- The forward catalog is fetched on every dial for diagnostics. Each OPEN request carries its name,
+  so the server resolves it against the configuration currently in force; additions, removals, and
+  retargeting therefore take effect on existing connections without numeric-ID bookkeeping.
 - Reloading the server configuration never interrupts a transfer. Every new stream is authorised
   against the configuration in force at that moment, so a client that has been revoked or narrowed
   stops being able to open anything more while what it is already forwarding finishes.
@@ -330,12 +315,12 @@ Server logs name a client by two different fields, which are deliberately not in
   looks the server up without announcing itself. Its transport key is generated per bind and never
   persisted, so nothing a client puts on the wire becomes a lasting record of where it is; the
   persistent pairing key stays on disk and is only ever seen inside an encrypted connection.
-- The server accepts at most 128 simultaneous client connections and 512 active streams overall,
-  and grants each connection at most 128 concurrent streams. That per-connection number is also
+- The server accepts at most 64 simultaneous client connections and 256 active streams overall,
+  and grants each connection at most 64 concurrent streams. That per-connection number is also
   what each client process allows itself in active local forwards, so the two agree and excess
-  work is refused rather than queued. Each stream has a 4 MiB receive window, while each side caps
-  aggregate receive and unacknowledged send data at 16 MiB per connection.
-- Each configured client also has its own budget, 16 connections and 128 streams, so one client
+  work is refused rather than queued. Each stream has a 1 MiB receive window, while each side caps
+  aggregate receive and unacknowledged send data at 4 MiB per connection.
+- Each configured client also has its own budget, 8 connections and 64 streams, so one client
   cannot deny service to the others by reconnecting in a loop or opening every forward at once.
   That budget belongs to the pairing token, so several processes sharing one token draw on one
   budget rather than getting a fresh allowance each. At the connection limit the server asks new
@@ -348,10 +333,10 @@ Server logs name a client by two different fields, which are deliberately not in
 - On Ctrl-C both binaries stop accepting and give forwards already copying bytes up to 10 seconds
   to finish before the connection is torn down. The server treats `SIGTERM` the same way, so it
   stops cleanly under a service manager without needing a `KillSignal` override.
-- The server warns at startup about an `allow` entry naming a forward that is not configured, and
-  about a config file other accounts can read, but starts either way. A reload re-checks both.
+- The server warns at startup and reload about an `allow` entry naming a forward that is not
+  configured. Identity loading rejects symlinks, non-files, and Unix modes that expose the private
+  key to group or other accounts.
 - Nagle's algorithm is disabled on both TCP hops, so interactive protocols are not delayed
   waiting for the peer's ACK.
-- The forwarding paths avoid intermediate payload copies where the APIs permit it: TCP reads are
-  handed to iroh as owned byte chunks, and already-reassembled QUIC chunks are written to TCP in
-  vectored batches without waiting for a batch to fill.
+- Forward completion logs report bytes successfully copied in both directions, including partial
+  counts when a transport aborts after OPEN was accepted.

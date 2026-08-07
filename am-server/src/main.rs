@@ -13,10 +13,11 @@ use std::{
     time::Duration,
 };
 
+use am_proto::private_key;
 use am_proto::{
-    ALPN, AUTH_FRAME_LEN, AdvertisedForward, AuthFrame, CLOSE_BUSY, CLOSE_PROTOCOL, CLOSE_UNAUTHORISED, PathKind,
-    PathWatch, RESET_BUSY, RESET_FORBIDDEN, RESET_PROTOCOL, RESET_UNKNOWN_FORWARD, RESET_UNREACHABLE, STREAM_OPEN,
-    STREAMS_PER_CONNECTION, auth_binding, encode_forwards, forward_bidi, transport_config, watch_connection_path,
+    ALPN, AUTH_FRAME_LEN, AdvertisedForward, AuthFrame, CLOSE_BUSY, CLOSE_PROTOCOL, CLOSE_UNAUTHORISED, OPEN_DENIED,
+    OPEN_OK, OPEN_UNREACHABLE, PathKind, PathWatch, RESET_BUSY, RESET_PROTOCOL, STREAMS_PER_CONNECTION, auth_binding,
+    decode_open, encode_forwards, forward_bidi, transport_config, watch_connection_path,
 };
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
@@ -29,7 +30,7 @@ use n0_error::{Result, StdResultExt, bail_any};
 use tokio::{
     net::TcpStream,
     sync::{OwnedSemaphorePermit, Semaphore},
-    time::timeout,
+    time::{Instant, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -40,10 +41,10 @@ const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const BACKEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const CONNECTION_LIMIT: usize = 128;
-const STREAM_LIMIT: usize = 512;
-const CLIENT_CONNECTION_LIMIT: usize = 16;
-const CLIENT_STREAM_LIMIT: usize = 128;
+const CONNECTION_LIMIT: usize = 64;
+const STREAM_LIMIT: usize = 256;
+const CLIENT_CONNECTION_LIMIT: usize = 8;
+const CLIENT_STREAM_LIMIT: usize = 64;
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Signal receivers are created before startup work so service-manager signals are queued rather
@@ -79,11 +80,14 @@ struct Args {
 enum Command {
     /// Serve the forwards described by a configuration file.
     Serve {
+        /// Private identity created by `keygen` and loaded only at startup.
+        #[clap(long)]
+        identity: PathBuf,
         /// Path of the configuration file.
         config: PathBuf,
     },
-    /// Print a fresh secret key and the public key clients connect to.
-    Keygen,
+    /// Create a private server identity and print its public endpoint ID.
+    Keygen { identity: PathBuf },
 }
 
 #[tokio::main]
@@ -91,11 +95,8 @@ async fn main() {
     let logger = kvlog::spawn_collector_from_env(Some("am-server"), true);
     let args = Args::parse();
     let result = match args.command {
-        Command::Serve { config } => serve(&config).await,
-        Command::Keygen => {
-            keygen();
-            Ok(())
-        }
+        Command::Serve { identity, config } => serve(&identity, &config).await,
+        Command::Keygen { identity } => keygen(&identity),
     };
     let code = match result {
         Ok(()) => 0,
@@ -108,27 +109,35 @@ async fn main() {
     std::process::exit(code);
 }
 
-fn keygen() {
+fn keygen(path: &Path) -> Result<()> {
     let key = SecretKey::generate();
-    println!("key = \"{}\"", data_encoding::HEXLOWER.encode(&key.to_bytes()));
-    println!("# public key: {}", key.public());
+    private_key::create(path, &key).with_std_context(|_| format!("creating identity {}", path.display()))?;
+    let parent = path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    private_key::sync_directory(parent)
+        .with_std_context(|_| format!("saving identity directory {}", parent.display()))?;
+    println!("{}", key.public());
+    Ok(())
 }
 
-async fn serve(path: &Path) -> Result<()> {
+fn load_identity(path: &Path) -> Result<SecretKey> {
+    private_key::load(path).with_std_context(|_| format!("loading identity {}", path.display()))
+}
+
+async fn serve(identity_path: &Path, path: &Path) -> Result<()> {
     #[cfg(unix)]
     let signals = ShutdownSignals::new()?;
     let config = config::load(path)?;
     for warning in &config.warnings {
         kvlog::warn!("configuration warning", detail = %warning);
     }
-    let key = config.key.clone();
-    let server = Arc::new(Server::new(config)?);
+    let key = load_identity(identity_path)?;
+    let server = Arc::new(Server::new(key.public(), config)?);
     // One inbound stream is all an unauthenticated peer gets. `Handler::accept` raises the grant
     // to `STREAMS_PER_CONNECTION` once a connection has proved a configured pairing key.
     let endpoint = Endpoint::builder(presets::N0).secret_key(key).transport_config(transport_config(1)).bind().await?;
 
     if timeout(ONLINE_TIMEOUT, endpoint.online()).await.is_err() {
-        kvlog::warn!("no home relay yet, continuing anyway");
+        kvlog::warn!("no home relay yet, continuing anyway", connectivity = "degraded");
     }
     let snapshot = server.snapshot();
     kvlog::info!(
@@ -141,7 +150,7 @@ async fn serve(path: &Path) -> Result<()> {
         client_connection_limit = CLIENT_CONNECTION_LIMIT,
         client_stream_limit = CLIENT_STREAM_LIMIT,
     );
-    for forward in snapshot.forwards.iter().flatten() {
+    for forward in snapshot.forwards.values() {
         kvlog::info!("forward", name = forward.name.as_str(), target = %forward.target, info = forward.info.as_str());
     }
     drop(snapshot);
@@ -160,9 +169,9 @@ async fn serve(path: &Path) -> Result<()> {
         }))
         .spawn();
     #[cfg(unix)]
-    until_shutdown(&server, path, signals).await?;
+    until_shutdown(&server, path, router.endpoint(), signals).await?;
     #[cfg(not(unix))]
-    until_shutdown(&server, path).await?;
+    until_shutdown(&server, path, router.endpoint()).await?;
     kvlog::info!("shutting down, draining active forwards");
     router.shutdown().await.anyerr()?;
     Ok(())
@@ -173,7 +182,7 @@ async fn serve(path: &Path) -> Result<()> {
 /// A failed reload is reported and the running configuration is left in place, so a config file
 /// saved mid-edit cannot take a serving process down.
 #[cfg(unix)]
-async fn until_shutdown(server: &Server, path: &Path, mut signals: ShutdownSignals) -> Result<()> {
+async fn until_shutdown(server: &Server, path: &Path, endpoint: &Endpoint, mut signals: ShutdownSignals) -> Result<()> {
     loop {
         tokio::select! {
             _ = signals.interrupt.recv() => return Ok(()),
@@ -184,13 +193,17 @@ async fn until_shutdown(server: &Server, path: &Path, mut signals: ShutdownSigna
                     kvlog::error!("reload failed, keeping the running configuration", error = %format!("{err:#}"));
                 }
             },
+            _ = endpoint.closed() => bail_any!("endpoint/router terminated unexpectedly"),
         }
     }
 }
 
 #[cfg(not(unix))]
-async fn until_shutdown(_server: &Server, _path: &Path) -> Result<()> {
-    tokio::signal::ctrl_c().await.anyerr()
+async fn until_shutdown(_server: &Server, _path: &Path, endpoint: &Endpoint) -> Result<()> {
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result.anyerr(),
+        _ = endpoint.closed() => bail_any!("endpoint/router terminated unexpectedly"),
+    }
 }
 
 /// Logs what a reload changed, one line for the totals and one per non-empty change list.
@@ -230,8 +243,8 @@ struct Server {
 /// One generation of the configuration file, replaced atomically by a reload.
 #[derive(Debug)]
 struct Snapshot {
-    /// Indexed by wire ID. [`None`] is an ID whose forward is no longer configured.
-    forwards: Vec<Option<Forward>>,
+    /// Configured forwards resolved directly by their validated wire names.
+    forwards: HashMap<String, Forward>,
     /// The configured forwards sorted by name, the source every catalog is built from.
     advertised: Vec<AdvertisedForward>,
     clients: HashMap<EndpointId, Arc<Client>>,
@@ -239,31 +252,13 @@ struct Snapshot {
 
 /// State keyed by pairing key rather than by configuration generation.
 ///
-/// A forward name that is deleted keeps its ID reserved so that re-adding it later cannot make a
-/// stale client reach a different backend. Client budgets are held weakly: active configuration,
-/// connections, and streams keep them alive, while later reloads prune pairing keys no longer in
-/// use. A reload that fails partway may reserve forward IDs for names it went on to reject, which
-/// costs nothing but the reservation.
+/// Client budgets are held weakly so reload cannot create a second quota for a pairing key.
 #[derive(Debug, Default)]
 struct Registry {
-    forward_ids: HashMap<String, u16>,
     client_slots: HashMap<EndpointId, Weak<ClientSlots>>,
 }
 
 impl Registry {
-    /// Returns the wire ID this forward name owns for the life of the process.
-    fn forward_id(&mut self, name: &str) -> Result<u16> {
-        if let Some(id) = self.forward_ids.get(name) {
-            return Ok(*id);
-        }
-        // IDs are handed out densely and never reclaimed, so the count is the next free one.
-        let Ok(id) = u16::try_from(self.forward_ids.len()) else {
-            bail_any!("at most {} distinct forward names may be configured before a restart", u16::MAX as u32 + 1);
-        };
-        self.forward_ids.insert(name.to_string(), id);
-        Ok(id)
-    }
-
     /// Returns the live budget belonging to this pairing key, or creates its first one.
     fn slots_for(&mut self, pairing_key: EndpointId) -> Arc<ClientSlots> {
         if let Some(slots) = self.client_slots.get(&pairing_key).and_then(Weak::upgrade) {
@@ -294,7 +289,8 @@ struct Client {
     name: String,
     /// The key this client signs its connection proofs with, never a transport endpoint ID.
     pairing_key: EndpointId,
-    profile: Arc<AccessProfile>,
+    policy: Policy,
+    catalog: Bytes,
     slots: Arc<ClientSlots>,
 }
 
@@ -335,29 +331,23 @@ struct ClientPermit {
     _slots: Arc<ClientSlots>,
 }
 
-/// Immutable authorization and wire catalog shared by every client with the same grants.
-#[derive(Debug)]
-struct AccessProfile {
-    /// Sorted compact IDs, or [`None`] when every configured forward is allowed.
-    allowed: Option<Arc<[u16]>>,
-    /// Encoded once and handed to QUIC as shared storage for every query response.
-    catalog: Bytes,
-}
-
-impl AccessProfile {
-    fn permits(&self, id: u16) -> bool {
-        self.allowed.as_ref().is_none_or(|allowed| allowed.binary_search(&id).is_ok())
-    }
-}
-
 impl Client {
-    fn permits(&self, id: u16) -> bool {
-        self.profile.permits(id)
+    fn permits(&self, name: &str) -> bool {
+        match &self.policy {
+            Policy::All => true,
+            Policy::Names(names) => names.binary_search_by(|allowed| allowed.as_str().cmp(name)).is_ok(),
+        }
     }
 
     fn catalog(&self) -> &Bytes {
-        &self.profile.catalog
+        &self.catalog
     }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Policy {
+    All,
+    Names(Arc<[String]>),
 }
 
 /// Which of a client's two budgets to draw from.
@@ -368,79 +358,38 @@ enum Slot {
 }
 
 /// Turns one parsed configuration file into the snapshot the server serves from.
-///
-/// Wire IDs come from `registry` rather than from the order forwards appear in, so a name keeps
-/// its ID across a reload. Reassigning them would silently reroute the clients that are already
-/// connected, since each caches the catalog it was given for the life of its connection.
 fn build_snapshot(registry: &mut Registry, config: config::Config) -> Result<Snapshot> {
     registry.prune_client_slots();
-    let mut forwards: Vec<Option<Forward>> = Vec::new();
+    let mut forwards = HashMap::with_capacity(config.forwards.len());
     let mut advertised = Vec::with_capacity(config.forwards.len());
-    let mut ids = HashMap::with_capacity(config.forwards.len());
-    // `config.forwards` is ordered by name, so the catalog is too.
     for (name, forward) in config.forwards {
-        let id = registry.forward_id(&name)?;
-        let index = id as usize;
-        if forwards.len() <= index {
-            forwards.resize_with(index + 1, || None);
-        }
-        advertised.push(AdvertisedForward { id, name: name.clone(), info: forward.info.clone() });
-        ids.insert(name.clone(), id);
-        forwards[index] = Some(Forward { name, target: forward.target, info: forward.info });
+        advertised.push(AdvertisedForward { name: name.clone(), info: forward.info.clone() });
+        forwards.insert(name.clone(), Forward { name, target: forward.target, info: forward.info });
     }
-    let all = Arc::new(AccessProfile { allowed: None, catalog: Bytes::from(encode_forwards(&advertised).anyerr()?) });
-
-    // Profiles are keyed by their normalized ID set so repeated or reordered allow-lists
-    // share both the authorization index and the encoded catalog.
-    let mut profiles: HashMap<Arc<[u16]>, Arc<AccessProfile>> = HashMap::new();
+    let all_catalog = Bytes::from(encode_forwards(&advertised).anyerr()?);
     let mut clients = HashMap::with_capacity(config.clients.len());
     for client in config.clients {
-        let profile = match client.allow {
-            None => all.clone(),
-            Some(names) => {
-                // Resolved against the forwards configured now, not against every name the
-                // registry has seen, so an `allow` entry naming a deleted forward grants nothing.
-                let mut allowed = Vec::with_capacity(names.len());
-                for name in names {
-                    if let Some(id) = ids.get(&name) {
-                        allowed.push(*id);
-                    }
+        let (policy, catalog) =
+            match client.allow {
+                config::Allow::All => (Policy::All, all_catalog.clone()),
+                config::Allow::Names(names) => {
+                    let policy = Policy::Names(names.into());
+                    let catalog: Vec<_> = advertised.iter().filter(|forward| {
+                    matches!(&policy, Policy::Names(names) if names.binary_search(&forward.name).is_ok())
+                }).cloned().collect();
+                    (policy, Bytes::from(encode_forwards(&catalog).anyerr()?))
                 }
-                allowed.sort_unstable();
-                allowed.dedup();
-                if allowed.len() == advertised.len() {
-                    all.clone()
-                } else {
-                    let allowed: Arc<[u16]> = allowed.into();
-                    if let Some(profile) = profiles.get(&allowed) {
-                        profile.clone()
-                    } else {
-                        let catalog: Vec<_> = advertised
-                            .iter()
-                            .filter(|forward| allowed.binary_search(&forward.id).is_ok())
-                            .cloned()
-                            .collect();
-                        let profile = Arc::new(AccessProfile {
-                            allowed: Some(allowed.clone()),
-                            catalog: Bytes::from(encode_forwards(&catalog).anyerr()?),
-                        });
-                        profiles.insert(allowed, profile.clone());
-                        profile
-                    }
-                }
-            }
-        };
+            };
         let pairing_key = client.pairing_key;
         let slots = registry.slots_for(pairing_key);
-        clients.insert(pairing_key, Arc::new(Client { name: client.name, pairing_key, profile, slots }));
+        clients.insert(pairing_key, Arc::new(Client { name: client.name, pairing_key, policy, catalog, slots }));
     }
 
     Ok(Snapshot { forwards, advertised, clients })
 }
 
 impl Server {
-    fn new(config: config::Config) -> Result<Server> {
-        let identity = config.key.public();
+    fn new(identity: EndpointId, config: config::Config) -> Result<Server> {
         let mut registry = Registry::default();
         let snapshot = build_snapshot(&mut registry, config)?;
         Ok(Server {
@@ -472,15 +421,11 @@ impl Server {
     ///
     /// # Errors
     ///
-    /// Returns the parse or validation failure without disturbing the running configuration. The
-    /// server's `key` cannot change, since its endpoint is already bound to that identity.
+    /// Returns the parse or validation failure without disturbing the running configuration.
     fn reload(&self, path: &Path) -> Result<Changes> {
         let config = config::load(path)?;
         for warning in &config.warnings {
             kvlog::warn!("configuration warning", detail = %warning);
-        }
-        if config.key.public() != self.identity {
-            bail_any!("the server identity cannot change while it is running, restart to change `key`");
         }
         // The registry lock serializes reloads but is never taken on the serving path. Build and
         // compare while holding it, then keep the configuration write lock to one pointer swap.
@@ -498,12 +443,12 @@ impl Snapshot {
         self.clients.get(&pairing_key).cloned()
     }
 
-    fn forward(&self, id: u16) -> Option<&Forward> {
-        self.forwards.get(id as usize)?.as_ref()
+    fn forward(&self, name: &str) -> Option<&Forward> {
+        self.forwards.get(name)
     }
 
     fn forwards_by_name(&self) -> BTreeMap<&str, &Forward> {
-        self.forwards.iter().flatten().map(|forward| (forward.name.as_str(), forward)).collect()
+        self.forwards.values().map(|forward| (forward.name.as_str(), forward)).collect()
     }
 
     fn clients_by_name(&self) -> BTreeMap<&str, &Client> {
@@ -535,9 +480,8 @@ impl Changes {
         changes.clients_added = missing_from(&old, &new);
         changes.clients_removed = missing_from(&new, &old);
         // Profiles are rebuilt by every reload, so they are compared by the grants they carry.
-        changes.clients_changed = differing(&old, &new, |old, new| {
-            old.pairing_key != new.pairing_key || old.profile.allowed.as_deref() != new.profile.allowed.as_deref()
-        });
+        changes.clients_changed =
+            differing(&old, &new, |old, new| old.pairing_key != new.pairing_key || old.policy != new.policy);
         changes
     }
 
@@ -659,10 +603,12 @@ async fn authenticate(server: &Server, connection: &Connection, transport: Endpo
     let budget = access.slots.clone();
     let Ok(connection_permit) = budget.take(Slot::Connection) else {
         kvlog::warn!(
-            "connection refused, client connection limit reached",
-            transport = %transport,
-            client = %pairing_key,
-            name = access.name.as_str(),
+                "connection refused, client connection limit reached",
+                transport = %transport,
+                client = %pairing_key,
+                name = access.name.as_str(),
+                current = CLIENT_CONNECTION_LIMIT,
+                maximum = CLIENT_CONNECTION_LIMIT,
         );
         connection.close(VarInt::from_u32(CLOSE_BUSY), b"client connection limit reached");
         return None;
@@ -699,7 +645,12 @@ impl ProtocolHandler for Handler {
         // Taken before authentication rather than after it, so the number of peers that can sit
         // in the authentication exchange at once is bounded by the same server-wide limit.
         let Ok(_connection_permit) = server.connection_slots.clone().try_acquire_owned() else {
-            kvlog::warn!("connection refused, server connection limit reached", transport = %transport);
+            kvlog::warn!(
+                "connection refused, server connection limit reached",
+                transport = %transport,
+                current = CONNECTION_LIMIT,
+                maximum = CONNECTION_LIMIT,
+            );
             connection.close(VarInt::from_u32(CLOSE_BUSY), b"connection limit reached");
             return Ok(());
         };
@@ -723,7 +674,12 @@ impl ProtocolHandler for Handler {
                 }
             };
             let Ok(stream_permit) = server.stream_slots.clone().try_acquire_owned() else {
-                kvlog::warn!("stream refused, server forwarding limit reached", client = %id);
+                kvlog::warn!(
+                    "stream refused, server forwarding limit reached",
+                    client = %id,
+                    current = STREAM_LIMIT,
+                    maximum = STREAM_LIMIT,
+                );
                 reject(send, recv, RESET_BUSY);
                 continue;
             };
@@ -731,15 +687,17 @@ impl ProtocolHandler for Handler {
             // this access decision into the request. `stream` authorises again after reading the
             // complete header so a reload can still revoke a pre-opened stream.
             let Some(access) = server.access(id) else {
-                kvlog::warn!("stream refused, client is no longer authorised", client = %id);
-                reject(send, recv, RESET_FORBIDDEN);
-                continue;
+                kvlog::warn!("connection closed, client is no longer authorised", client = %id);
+                connection.close(VarInt::from_u32(CLOSE_UNAUTHORISED), b"not authorised");
+                return Ok(());
             };
             let Ok(client_stream_permit) = authenticated.budget.take(Slot::Stream) else {
                 kvlog::warn!(
                     "stream refused, client forwarding limit reached",
                     client = %id,
                     name = access.name.as_str(),
+                    current = CLIENT_STREAM_LIMIT,
+                    maximum = CLIENT_STREAM_LIMIT,
                 );
                 reject(send, recv, RESET_BUSY);
                 continue;
@@ -780,123 +738,120 @@ async fn stream(
     send: SendStream,
     mut recv: RecvStream,
 ) -> Result<()> {
-    let mut kind = [0u8; 1];
-    match timeout(STREAM_HEADER_TIMEOUT, recv.read_exact(&mut kind)).await {
-        Ok(Ok(())) => {}
+    let started = Instant::now();
+    let request = async {
+        let mut prefix = [0u8; 2];
+        recv.read_exact(&mut prefix).await.anyerr()?;
+        let header_len = 2 + prefix[1] as usize;
+        let mut header = Vec::with_capacity(header_len);
+        header.extend_from_slice(&prefix);
+        header.resize(header_len, 0);
+        recv.read_exact(&mut header[2..]).await.anyerr()?;
+        decode_open(&header).map(str::to_string).anyerr()
+    };
+    let name = match timeout(STREAM_HEADER_TIMEOUT, request).await {
+        Ok(Ok(name)) => name,
         Ok(Err(err)) => {
-            kvlog::warn!("malformed stream header", client = %client, error = %err);
+            kvlog::warn!("malformed OPEN request", client = %client, error = %err);
             reject(send, recv, RESET_PROTOCOL);
             return Ok(());
         }
         Err(_) => {
-            kvlog::warn!("stream header timed out", client = %client);
+            kvlog::warn!("OPEN request timed out", client = %client);
             reject(send, recv, RESET_PROTOCOL);
             return Ok(());
         }
-    }
-    // Authentication is the first stream of a connection and nothing else. Every stream that
-    // reaches here opens a forward, including a second authentication attempt.
-    if kind[0] != STREAM_OPEN {
-        kvlog::warn!("unexpected stream kind", client = %client, kind = u32::from(kind[0]));
-        reject(send, recv, RESET_PROTOCOL);
-        return Ok(());
-    }
-    let mut id = [0u8; 2];
-    match timeout(STREAM_HEADER_TIMEOUT, recv.read_exact(&mut id)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            kvlog::warn!("malformed open header", client = %client, error = %err);
-            reject(send, recv, RESET_PROTOCOL);
-            return Ok(());
-        }
-        Err(_) => {
-            kvlog::warn!("open header timed out", client = %client);
-            reject(send, recv, RESET_PROTOCOL);
-            return Ok(());
-        }
-    }
-
-    // Authorization is deliberately read only after the complete request is available. A peer
-    // cannot pre-open an idle stream and retain permissions across a reload.
-    let snapshot = server.snapshot();
-    let Some(access) = snapshot.access(client) else {
-        kvlog::warn!("stream refused, client is no longer authorised", client = %client);
-        reject(send, recv, RESET_FORBIDDEN);
+    };
+    let Some(resolved) = server.snapshot().resolve(client, &name) else {
+        respond(send, OPEN_DENIED).await?;
+        completion("denied", started, 0, 0, client, "", &name, path.kind());
         return Ok(());
     };
-    open(&snapshot, &access, client, &path, u16::from_be_bytes(id), send, recv).await
-}
-
-async fn open(
-    snapshot: &Snapshot,
-    access: &Client,
-    client: EndpointId,
-    path: &PathWatch,
-    id: u16,
-    send: SendStream,
-    recv: RecvStream,
-) -> Result<()> {
-    let Some(forward) = snapshot.forward(id) else {
-        kvlog::warn!(
-            "refused forward, no such ID",
-            client = %client,
-            name = access.name.as_str(),
-            forward_id = id,
-        );
-        reject(send, recv, RESET_UNKNOWN_FORWARD);
-        return Ok(());
-    };
-    if !access.permits(id) {
-        kvlog::warn!(
-            "refused forward, not allowed",
-            client = %client,
-            name = access.name.as_str(),
-            forward = forward.name.as_str(),
-            forward_id = id,
-        );
-        reject(send, recv, RESET_FORBIDDEN);
-        return Ok(());
-    }
-    let backend = forward.target;
-
+    let Resolved { backend, forward, client_name } = resolved;
+    let mut send = send;
     let tcp = match timeout(BACKEND_CONNECT_TIMEOUT, TcpStream::connect(backend)).await {
         Ok(Ok(tcp)) => tcp,
         Ok(Err(err)) => {
             kvlog::warn!(
                 "backend unreachable",
                 client = %client,
-                name = access.name.as_str(),
-                forward = forward.name.as_str(),
+                name = client_name.as_str(),
+                forward = forward.as_str(),
                 backend = %backend,
                 error = %err,
             );
-            reject(send, recv, RESET_UNREACHABLE);
+            respond(send, OPEN_UNREACHABLE).await?;
+            completion("unreachable", started, 0, 0, client, &client_name, &forward, path.kind());
             return Ok(());
         }
         Err(_) => {
             kvlog::warn!(
                 "backend connection timed out",
                 client = %client,
-                name = access.name.as_str(),
-                forward = forward.name.as_str(),
+                name = client_name.as_str(),
+                forward = forward.as_str(),
                 backend = %backend,
             );
-            reject(send, recv, RESET_UNREACHABLE);
+            respond(send, OPEN_UNREACHABLE).await?;
+            completion("unreachable", started, 0, 0, client, &client_name, &forward, path.kind());
             return Ok(());
         }
     };
     tcp.set_nodelay(true).ok();
+    send.write_all(&[OPEN_OK]).await.anyerr()?;
+    let result = forward_bidi(tcp, recv, send).await;
+    let (outcome, uploaded, downloaded) = match &result {
+        Ok((uploaded, downloaded)) => ("complete", *uploaded, *downloaded),
+        Err(err) => ("post-open abort", err.uploaded(), err.downloaded()),
+    };
+    completion(outcome, started, uploaded, downloaded, client, &client_name, &forward, path.kind());
+    result.anyerr().map(|_| ())
+}
+
+struct Resolved {
+    backend: SocketAddr,
+    forward: String,
+    client_name: String,
+}
+
+impl Snapshot {
+    fn resolve(&self, pairing_key: EndpointId, name: &str) -> Option<Resolved> {
+        let access = self.clients.get(&pairing_key)?;
+        if !access.permits(name) {
+            return None;
+        }
+        let forward = self.forward(name)?;
+        Some(Resolved { backend: forward.target, forward: forward.name.clone(), client_name: access.name.clone() })
+    }
+}
+
+async fn respond(mut send: SendStream, status: u8) -> Result<()> {
+    send.write_all(&[status]).await.anyerr()?;
+    send.finish().anyerr()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn completion(
+    outcome: &str,
+    started: Instant,
+    uploaded: u64,
+    downloaded: u64,
+    client: EndpointId,
+    name: &str,
+    forward: &str,
+    path: PathKind,
+) {
     kvlog::info!(
-        "proxying TCP connection",
+        "forward complete",
+        outcome = outcome,
+        duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        uploaded = uploaded,
+        downloaded = downloaded,
         client = %client,
-        name = access.name.as_str(),
-        forward = forward.name.as_str(),
-        forward_id = id,
-        backend = %backend,
-        path = path.kind().as_str(),
+        name = name,
+        forward = forward,
+        path = path.as_str(),
     );
-    forward_bidi(tcp, recv, send).await.anyerr()?;
-    Ok(())
 }
 
 /// Reports the path a connection selects, named by the endpoint the transport actually uses.

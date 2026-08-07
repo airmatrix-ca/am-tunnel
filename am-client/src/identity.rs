@@ -5,12 +5,12 @@
 //! afresh for each bound endpoint.
 
 use std::{
-    env, fs,
-    io::{self, Write},
+    env, fs, io,
     path::{Path, PathBuf},
     str::FromStr,
 };
 
+use am_proto::private_key;
 use iroh::{EndpointId, SecretKey};
 use n0_error::{Result, StdResultExt, bail_any};
 
@@ -55,12 +55,23 @@ impl IdentityStore {
         // pairing key wins the race.
         let key = SecretKey::generate();
         let temporary = self.root.join(format!(".{}.{}.{}.tmp", server, key.public(), std::process::id()));
-        let write_result = write_new(&temporary, &key).and_then(|()| match fs::hard_link(&temporary, &path) {
-            Ok(()) => Ok(Some(key.clone())),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(None),
-            Err(err) => Err(err).with_std_context(|_| format!("saving pairing key for server {server}")),
-        });
-        let _ = fs::remove_file(&temporary);
+        let write_result = (|| {
+            private_key::create(&temporary, &key)
+                .with_std_context(|_| format!("creating pairing key for server {server}"))?;
+            match fs::hard_link(&temporary, &path) {
+                Ok(()) => Ok(Some(key.clone())),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+                Err(err) => Err(err).with_std_context(|_| format!("saving pairing key for server {server}")),
+            }
+        })();
+        match fs::remove_file(&temporary) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_std_context(|_| format!("cleaning up pairing key {}", temporary.display()));
+            }
+        }
+        private_key::sync_directory(&self.root)?;
 
         match write_result? {
             Some(key) => Ok(key),
@@ -86,8 +97,11 @@ impl IdentityStore {
             let Some(name) = name.to_str() else {
                 bail_any!("{} contains a pairing key with a non-UTF-8 filename", self.root.display());
             };
-            if name.starts_with('.') || !entry.file_type().std_context("reading pairing key file type")?.is_file() {
+            if name.starts_with('.') {
                 continue;
+            }
+            if !entry.file_type().std_context("reading pairing key file type")?.is_file() {
+                bail_any!("pairing key {} must be a regular file, not a symlink", entry.path().display());
             }
             let server = EndpointId::from_str(name).with_std_context(|_| {
                 format!("invalid server public key in pairing key filename {}", entry.path().display())
@@ -113,7 +127,24 @@ impl IdentityStore {
         }
         builder
             .create(&self.root)
-            .with_std_context(|_| format!("creating pairing key directory {}", self.root.display()))
+            .with_std_context(|_| format!("creating pairing key directory {}", self.root.display()))?;
+        let metadata = fs::symlink_metadata(&self.root)
+            .with_std_context(|_| format!("reading pairing key directory {}", self.root.display()))?;
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+            bail_any!("pairing key root {} must be a real directory, not a symlink", self.root.display());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.mode() & 0o022 != 0 {
+                bail_any!(
+                    "pairing key directory {} has mode {:04o}, which is writable by other accounts; chmod 700 it",
+                    self.root.display(),
+                    metadata.mode() & 0o7777
+                );
+            }
+        }
+        Ok(())
     }
 
     fn path(&self, server: EndpointId) -> PathBuf {
@@ -144,55 +175,11 @@ enum LoadError {
 }
 
 fn load(path: &Path) -> std::result::Result<SecretKey, LoadError> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(LoadError::Missing),
-        Err(err) => {
-            return Err(LoadError::Invalid(n0_error::anyerr!(err, "reading pairing key {}", path.display())));
-        }
-    };
-    if let Err(err) = private_file(path) {
-        return Err(LoadError::Invalid(err));
+    match private_key::load(path) {
+        Ok(key) => Ok(key),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Err(LoadError::Missing),
+        Err(err) => Err(LoadError::Invalid(n0_error::anyerr!(err, "loading pairing key {}", path.display()))),
     }
-    SecretKey::from_str(text.trim())
-        .with_std_context(|_| format!("parsing pairing key {}", path.display()))
-        .map_err(LoadError::Invalid)
-}
-
-fn write_new(path: &Path, key: &SecretKey) -> Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).with_std_context(|_| format!("creating pairing key {}", path.display()))?;
-    writeln!(file, "{}", data_encoding::HEXLOWER.encode(&key.to_bytes()))
-        .with_std_context(|_| format!("writing pairing key {}", path.display()))?;
-    file.sync_all().with_std_context(|_| format!("saving pairing key {}", path.display()))
-}
-
-#[cfg(unix)]
-fn private_file(path: &Path) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-
-    let mode = fs::metadata(path)
-        .with_std_context(|_| format!("reading permissions of pairing key {}", path.display()))?
-        .mode();
-    if mode & 0o077 != 0 {
-        bail_any!(
-            "pairing key {} has mode {:04o}, which lets other accounts access it; chmod 600 it",
-            path.display(),
-            mode & 0o7777
-        );
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn private_file(_path: &Path) -> Result<()> {
-    Ok(())
 }
 
 #[cfg(test)]
@@ -255,5 +242,36 @@ mod tests {
         let error = store.get(server).unwrap_err();
         assert!(format!("{error:#}").contains("chmod 600"));
         fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_unsafe_roots_and_non_regular_keys() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let unsafe_store = store();
+        fs::create_dir_all(&unsafe_store.root).unwrap();
+        fs::set_permissions(&unsafe_store.root, fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(format!("{:#}", unsafe_store.get(SecretKey::generate().public()).unwrap_err()).contains("chmod 700"));
+
+        fs::set_permissions(&unsafe_store.root, fs::Permissions::from_mode(0o700)).unwrap();
+        let server = SecretKey::generate().public();
+        let target = unsafe_store.root.join("target");
+        fs::write(&target, data_encoding::HEXLOWER.encode(&SecretKey::generate().to_bytes())).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, unsafe_store.path(server)).unwrap();
+        assert!(format!("{:#}", unsafe_store.get(server).unwrap_err()).contains("regular file"));
+        let directory_key = SecretKey::generate().public();
+        fs::create_dir(unsafe_store.path(directory_key)).unwrap();
+        assert!(format!("{:#}", unsafe_store.get(directory_key).unwrap_err()).contains("regular file"));
+        fs::remove_dir_all(&unsafe_store.root).unwrap();
+
+        let real = store();
+        fs::create_dir_all(&real.root).unwrap();
+        let linked = store();
+        symlink(&real.root, &linked.root).unwrap();
+        assert!(format!("{:#}", linked.get(SecretKey::generate().public()).unwrap_err()).contains("real directory"));
+        fs::remove_file(&linked.root).unwrap();
+        fs::remove_dir_all(&real.root).unwrap();
     }
 }

@@ -2,19 +2,19 @@
 
 mod identity;
 
-use std::{cell::Cell, fmt::Write as _, net::SocketAddr, rc::Rc, str::FromStr, time::Duration};
+use std::{cell::Cell, fmt::Write as _, io, net::SocketAddr, rc::Rc, str::FromStr, time::Duration};
 
 use am_proto::{
-    ALPN, AdvertisedForward, CLOSE_UNAUTHORISED, MAX_CATALOG_SIZE, PathKind, PathWatch, STREAM_OPEN,
-    STREAMS_PER_CONNECTION, decode_forwards, forward_bidi, reset_code, reset_reason, sign_auth_frame, transport_config,
-    valid_forward_name, watch_connection_path,
+    ALPN, AdvertisedForward, CLOSE_UNAUTHORISED, MAX_CATALOG_SIZE, OPEN_DENIED, OPEN_OK, OPEN_UNREACHABLE, PathKind,
+    PathWatch, STREAMS_PER_CONNECTION, decode_forwards, encode_open, forward_bidi, reset_code, reset_reason,
+    sign_auth_frame, transport_config, valid_forward_name, watch_connection_path,
 };
 use clap::{Parser, Subcommand};
 use identity::IdentityStore;
 use iroh::{
     Endpoint, EndpointId, SecretKey,
     address_lookup::{DnsAddressLookup, PkarrResolver},
-    endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt, presets},
+    endpoint::{Connection, ConnectionError, ReadExactError, RecvStream, SendStream, VarInt, presets},
 };
 use n0_error::{Result, StdResultExt, bail_any};
 use tokio::{
@@ -32,7 +32,6 @@ const FORWARD_LIMIT: usize = STREAMS_PER_CONNECTION as usize;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(250);
 const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_IDLE_TIMEOUT: &str = "5m";
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
 const DIAL_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 /// Code the client closes a connection with. Nothing has gone wrong, so the reason carries the
@@ -73,12 +72,6 @@ struct JoinArgs {
     /// Forward mapping to serve, binding 127.0.0.1 by default. Repeat for more than one.
     #[clap(long = "forward", short = 'd', value_name = "[BIND:]LOCAL:NAME")]
     forwards: Vec<Mapping>,
-
-    /// Close the connection to the server after this long with no forward running.
-    ///
-    /// Takes `30s`, `5m`, `1h` or a plain number of seconds. `0` holds the connection open.
-    #[clap(long, value_name = "DURATION", default_value = DEFAULT_IDLE_TIMEOUT)]
-    idle_timeout: IdleTimeout,
 }
 
 #[derive(Parser)]
@@ -93,53 +86,6 @@ struct ServerArgs {
 struct Mapping {
     bind: SocketAddr,
     remote: String,
-}
-
-/// How long the connection to the server outlives the last forward that used it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum IdleTimeout {
-    /// Hold the connection for the life of the process.
-    Never,
-    After(Duration),
-}
-
-impl FromStr for IdleTimeout {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<IdleTimeout, String> {
-        if text == "off" || text == "never" {
-            return Ok(IdleTimeout::Never);
-        }
-        let mut count = text;
-        let mut scale = 1;
-        for (suffix, seconds) in [('s', 1), ('m', 60), ('h', 60 * 60)] {
-            let Some(rest) = text.strip_suffix(suffix) else {
-                continue;
-            };
-            count = rest;
-            scale = seconds;
-            break;
-        }
-        let Ok(count) = count.parse::<u64>() else {
-            return Err(format!("`{text}` is not a duration like 30s, 5m, 1h or a number of seconds"));
-        };
-        let Some(seconds) = count.checked_mul(scale) else {
-            return Err(format!("`{text}` is longer than this program can wait"));
-        };
-        match seconds {
-            0 => Ok(IdleTimeout::Never),
-            seconds => Ok(IdleTimeout::After(Duration::from_secs(seconds))),
-        }
-    }
-}
-
-impl std::fmt::Display for IdleTimeout {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            IdleTimeout::Never => formatter.write_str("never"),
-            IdleTimeout::After(after) => write!(formatter, "{}s", after.as_secs()),
-        }
-    }
 }
 
 /// Tracks client-side forwards for local admission control and connection idling.
@@ -157,12 +103,11 @@ struct ForwardActivity {
 struct ForwardActivityState {
     limit: usize,
     active: Cell<usize>,
-    idle_since: Cell<Instant>,
 }
 
 impl ForwardActivity {
     fn new(limit: usize) -> Self {
-        let state = ForwardActivityState { limit, active: Cell::new(0), idle_since: Cell::new(Instant::now()) };
+        let state = ForwardActivityState { limit, active: Cell::new(0) };
         Self { state: Rc::new(state) }
     }
 
@@ -176,20 +121,8 @@ impl ForwardActivity {
         Some(ActiveForward { state: self.state.clone() })
     }
 
-    /// How long no forward has been running, or [`None`] while at least one is.
-    ///
-    /// An [`ActiveForward`] is created before a forward dials and lives until that forward is done,
-    /// so this covers the whole forward rather than just the part that copies bytes.
-    fn idle_for(&self) -> Option<Duration> {
-        if self.state.active.get() != 0 {
-            return None;
-        }
-        Some(self.state.idle_since.get().elapsed())
-    }
-
-    /// Restarts the idle clock, so a connection just closed is not judged idle again immediately.
-    fn restart_idle_clock(&self) {
-        self.state.idle_since.set(Instant::now());
+    fn active(&self) -> usize {
+        self.state.active.get()
     }
 }
 
@@ -202,9 +135,6 @@ impl Drop for ActiveForward {
     fn drop(&mut self) {
         let active = self.state.active.get() - 1;
         self.state.active.set(active);
-        if active == 0 {
-            self.state.idle_since.set(Instant::now());
-        }
     }
 }
 
@@ -314,21 +244,18 @@ fn write_normalized_info(output: &mut String, info: &str) -> bool {
 }
 
 fn format_catalog(catalog: &[AdvertisedForward]) -> String {
-    let mut text = String::from("[");
-    for (index, forward) in catalog.iter().enumerate() {
+    let mut text = format!("{} forward(s) [", catalog.len());
+    for (index, forward) in catalog.iter().take(8).enumerate() {
         if index != 0 {
             text.push_str(", ");
         }
         write!(text, "`{}`", forward.name).unwrap();
-        if !forward.info.is_empty() {
-            let before_info = text.len();
-            text.push_str(" (");
-            if write_normalized_info(&mut text, &forward.info) {
-                text.push(')');
-            } else {
-                text.truncate(before_info);
-            }
+    }
+    if catalog.len() > 8 {
+        if !catalog.is_empty() {
+            text.push_str(", ");
         }
+        text.push('…');
     }
     text.push(']');
     text
@@ -341,8 +268,7 @@ fn main() {
         Command::Join(args) => join_entry(args, identities),
         Command::Pair(args) => {
             let pairing = identities.get(args.server)?;
-            println!("server public key: {}", args.server);
-            println!("pairing token: {}", pairing.public());
+            println!("{}", pairing.public());
             Ok(())
         }
         Command::Pairings => {
@@ -368,6 +294,11 @@ async fn join(args: JoinArgs, identities: IdentityStore) -> Result<()> {
     if args.forwards.is_empty() {
         bail_any!("no forward mappings given, pass at least one -d LOCAL:NAME");
     }
+    #[cfg(unix)]
+    let (mut interrupt, mut terminate) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        (signal(SignalKind::interrupt()).anyerr()?, signal(SignalKind::terminate()).anyerr()?)
+    };
     let pairing = identities.get(args.server)?;
     // One endpoint serves the whole process: reconnects reuse it, and a forwarded TCP connection
     // is a stream on its connection rather than an endpoint of its own.
@@ -389,7 +320,7 @@ async fn join(args: JoinArgs, identities: IdentityStore) -> Result<()> {
     });
     let forward_activity = ForwardActivity::new(FORWARD_LIMIT);
     let mut background = JoinSet::new();
-    kvlog::info!("joining", server = %args.server, idle_timeout = %args.idle_timeout);
+    kvlog::info!("joining", server = %args.server);
 
     for mapping in args.forwards {
         let listener =
@@ -405,13 +336,19 @@ async fn join(args: JoinArgs, identities: IdentityStore) -> Result<()> {
         background.spawn_local(listen(tunnel.clone(), listener, remote, forward_activity.clone()));
     }
 
-    if let IdleTimeout::After(after) = args.idle_timeout {
-        let tunnel = tunnel.clone();
-        let forward_activity = forward_activity.clone();
-        background.spawn_local(close_when_idle(tunnel, forward_activity, after));
-    }
-
-    tokio::signal::ctrl_c().await.anyerr()?;
+    #[cfg(unix)]
+    let outcome = tokio::select! {
+        _ = interrupt.recv() => Ok(()),
+        _ = terminate.recv() => Ok(()),
+        _ = tunnel.endpoint.closed() => Err(n0_error::anyerr!("endpoint terminated unexpectedly")),
+        task = background.join_next() => Err(n0_error::anyerr!("a listener/background task terminated unexpectedly: {task:?}")),
+    };
+    #[cfg(not(unix))]
+    let outcome = tokio::select! {
+        result = tokio::signal::ctrl_c() => result.anyerr(),
+        _ = tunnel.endpoint.closed() => Err(n0_error::anyerr!("endpoint terminated unexpectedly")),
+        task = background.join_next() => Err(n0_error::anyerr!("a listener/background task terminated unexpectedly: {task:?}")),
+    };
     kvlog::info!("shutting down, draining active forwards");
     background.abort_all();
     while background.join_next().await.is_some() {}
@@ -420,29 +357,14 @@ async fn join(args: JoinArgs, identities: IdentityStore) -> Result<()> {
         kvlog::warn!("forwards still running at shutdown, cutting them off", forwards = tunnel.forwards_running.len(),);
     }
     tunnel.endpoint.close().await;
-    Ok(())
+    outcome
 }
 
-/// A live connection to the server, and what it offered over it.
+/// A live connection to the server and its current path.
 #[derive(Clone)]
 struct Session {
     connection: Connection,
     path: PathWatch,
-    /// Named forwards the server offered when this connection was made, sorted by name.
-    catalog: Rc<[AdvertisedForward]>,
-}
-
-impl Session {
-    fn forward_id(&self, remote: &str) -> Result<u16> {
-        let found = self.catalog.binary_search_by(|forward| forward.name.as_str().cmp(remote));
-        let Ok(index) = found else {
-            bail_any!(
-                "the server does not serve `{remote}`, its available forwards are {}",
-                format_catalog(&self.catalog)
-            );
-        };
-        Ok(self.catalog[index].id)
-    }
 }
 
 /// Holds the connection to the server, dialling it on demand and replacing it once it closes.
@@ -524,10 +446,11 @@ impl Tunnel {
                 available = %format_catalog(&catalog),
             );
         }
-        Ok(Session { connection, path, catalog: catalog.into() })
+        Ok(Session { connection, path })
     }
 
     /// Hands the connection back, so the next forward dials a fresh one.
+    #[cfg(test)]
     async fn disconnect(&self) {
         let mut held = self.session.lock().await;
         let Some(session) = held.take() else {
@@ -535,26 +458,6 @@ impl Tunnel {
         };
         session.connection.close(VarInt::from_u32(CLIENT_CLOSE_CODE), b"idle");
         kvlog::info!("closed idle connection", server = %self.server);
-    }
-}
-
-/// Closes the connection once no forward has run for `after`.
-///
-/// An [`ActiveForward`] covers dialing through completion, so `idle_for` reports nothing while a
-/// forward could use the connection and the connection in use is never the one closed. Closing
-/// takes the lock that dialing holds, so the two cannot interleave; a forward that loses the race
-/// simply finds no connection and dials, which is the path a server-side close already takes.
-async fn close_when_idle(tunnel: Rc<Tunnel>, activity: ForwardActivity, after: Duration) {
-    loop {
-        let wait = match activity.idle_for() {
-            Some(idle) => after.saturating_sub(idle),
-            None => after,
-        };
-        sleep(wait).await;
-        if activity.idle_for().is_some_and(|idle| idle >= after) {
-            tunnel.disconnect().await;
-            activity.restart_idle_clock();
-        }
     }
 }
 
@@ -610,6 +513,8 @@ async fn listen(tunnel: Rc<Tunnel>, listener: TcpListener, remote: Rc<str>, forw
                 "local connection refused, forwarding limit reached",
                 peer = %peer,
                 remote = remote.as_ref(),
+                current = forward_activity.active(),
+                maximum = FORWARD_LIMIT,
             );
             drop(tcp);
             continue;
@@ -619,8 +524,19 @@ async fn listen(tunnel: Rc<Tunnel>, listener: TcpListener, remote: Rc<str>, forw
             let remote = remote.clone();
             async move {
                 let _active_forward = active_forward;
+                let started = Instant::now();
                 if let Err(err) = open(tunnel, tcp, peer, remote.as_ref()).await {
-                    kvlog::warn!("forward failed", peer = %peer, remote = remote.as_ref(), error = %err);
+                    kvlog::warn!(
+                        "forward complete",
+                        outcome = "pre-open failure",
+                        duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        uploaded = 0,
+                        downloaded = 0,
+                        peer = %peer,
+                        forward = remote.as_ref(),
+                        path = "unknown",
+                        error = %err,
+                    );
                 }
             }
         };
@@ -629,39 +545,87 @@ async fn listen(tunnel: Rc<Tunnel>, listener: TcpListener, remote: Rc<str>, forw
 }
 
 async fn open(tunnel: Rc<Tunnel>, tcp: TcpStream, peer: SocketAddr, remote: &str) -> Result<()> {
-    let (id, path, (mut send, recv)) = open_forward_stream(&tunnel, remote).await?;
-    let mut header = [STREAM_OPEN, 0, 0];
-    header[1..].copy_from_slice(&id.to_be_bytes());
+    let started = Instant::now();
+    let (path, (mut send, recv)) = open_forward_stream(&tunnel).await?;
+    send.write_all(&encode_open(remote).anyerr()?).await.anyerr()?;
+    proxy_open(tcp, peer, remote, path, send, recv, started).await
+}
 
-    send.write_all(&header).await.anyerr()?;
-    kvlog::info!(
-        "proxying TCP connection",
-        peer = %peer,
-        remote = remote,
-        forward_id = id,
-        path = path.kind().as_str(),
-    );
-    let Err(err) = forward_bidi(tcp, recv, send).await else {
+async fn proxy_open(
+    tcp: TcpStream,
+    peer: SocketAddr,
+    remote: &str,
+    path: PathWatch,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    started: Instant,
+) -> Result<()> {
+    let mut status = [0u8; 1];
+    match timeout(OPEN_STREAM_TIMEOUT, recv.read_exact(&mut status)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            let err = match err {
+                ReadExactError::ReadError(err) => io::Error::from(err),
+                ReadExactError::FinishedEarly(_) => io::Error::new(io::ErrorKind::UnexpectedEof, err),
+            };
+            if let Some(code) = reset_code(&err) {
+                bail_any!("the server reset the OPEN request before replying: {}", reset_reason(code));
+            }
+            return Err(err).anyerr();
+        }
+        Err(_) => bail_any!("the server did not answer OPEN within {OPEN_STREAM_TIMEOUT:?}"),
+    }
+    if status[0] != OPEN_OK {
+        send.finish().ok();
+        let outcome = match status[0] {
+            OPEN_DENIED => "denied",
+            OPEN_UNREACHABLE => "unreachable",
+            status => bail_any!("the server sent unknown OPEN status {status}"),
+        };
+        recv.read_to_end(0).await.anyerr()?;
+        completion(outcome, started, 0, 0, peer, remote, path.kind());
         return Ok(());
+    }
+    let result = forward_bidi(tcp, recv, send).await;
+    let (outcome, uploaded, downloaded) = match &result {
+        Ok((uploaded, downloaded)) => ("complete", *uploaded, *downloaded),
+        Err(err) => ("post-open abort", err.uploaded(), err.downloaded()),
     };
-    let Some(code) = reset_code(&err) else {
-        return Err(err).anyerr();
-    };
-    kvlog::warn!("server refused the forward", remote = remote, forward_id = id, reason = reset_reason(code));
+    completion(outcome, started, uploaded, downloaded, peer, remote, path.kind());
+    if let Err(err) = result {
+        kvlog::warn!("forward transport aborted after OPEN_OK", peer = %peer, forward = remote, error = %err);
+    }
     Ok(())
 }
 
-/// Opens a stream on a session that advertises `remote`, redialling once if the connection dies.
-///
-/// Validation lives inside the retry loop because a replacement session may advertise a
-/// different catalog or assign a different ID after the server restarts.
-async fn open_forward_stream(tunnel: &Tunnel, remote: &str) -> Result<(u16, PathWatch, (SendStream, RecvStream))> {
+fn completion(
+    outcome: &str,
+    started: Instant,
+    uploaded: u64,
+    downloaded: u64,
+    peer: SocketAddr,
+    forward: &str,
+    path: PathKind,
+) {
+    kvlog::info!(
+        "forward complete",
+        outcome = outcome,
+        duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        uploaded = uploaded,
+        downloaded = downloaded,
+        peer = %peer,
+        forward = forward,
+        path = path.as_str(),
+    );
+}
+
+/// Opens a stream on the current session, redialling once if the connection dies.
+async fn open_forward_stream(tunnel: &Tunnel) -> Result<(PathWatch, (SendStream, RecvStream))> {
     let mut retried = false;
     loop {
         let session = tunnel.session().await?;
-        let id = session.forward_id(remote)?;
         if let Some(streams) = open_stream(&session.connection).await? {
-            return Ok((id, session.path, streams));
+            return Ok((session.path, streams));
         }
         if retried {
             bail_any!("the connection to the server closed while opening a stream");
@@ -707,454 +671,4 @@ fn watch_path(connection: &Connection, server: EndpointId) -> PathWatch {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use am_proto::{AUTH_FRAME_LEN, AuthFrame, auth_binding, encode_forwards};
-    use iroh::address_lookup::memory::MemoryLookup;
-    use tokio::sync::oneshot;
-    use tokio_util::sync::CancellationToken;
-
-    #[test]
-    fn parses_default_and_explicit_bind_addresses() {
-        let default: Mapping = "8080:admin-http".parse().unwrap();
-        assert_eq!(default.bind, "127.0.0.1:8080".parse().unwrap());
-        assert_eq!(default.remote, "admin-http");
-
-        let explicit: Mapping = "[::1]:8080:admin-http".parse().unwrap();
-        assert_eq!(explicit.bind, "[::1]:8080".parse().unwrap());
-        assert_eq!(explicit.remote, "admin-http");
-    }
-
-    #[test]
-    fn formats_forward_catalogs_for_people() {
-        let catalog = vec![advertised(0, "admin-http", "System controller"), advertised(1, "ssh", "")];
-        assert_eq!(catalog_table(&catalog), "NAME        INFO\nadmin-http  System controller\nssh         \n");
-        assert_eq!(catalog_table(&[]), "No forwards available.\n");
-    }
-
-    #[test]
-    fn normalizes_untrusted_catalog_descriptions_for_terminal_output() {
-        let catalog = vec![
-            advertised(0, "unsafe", "\u{1b}]0;owned\u{7}  alpha\u{8}beta\n\t\u{9b}gamma\u{7f}"),
-            advertised(1, "empty", "\u{1b}\u{8}\n"),
-        ];
-
-        let table = catalog_table(&catalog);
-        assert_eq!(table, "NAME    INFO\nunsafe  ]0;owned alpha beta gamma\nempty   \n");
-        let diagnostic = format_catalog(&catalog);
-        assert_eq!(diagnostic, "[`unsafe` (]0;owned alpha beta gamma), `empty`]");
-        assert!(table.chars().all(|character| character == '\n' || !character.is_control()));
-        assert!(diagnostic.chars().all(|character| !character.is_control()));
-    }
-
-    /// A mapping that cannot be honoured has to be rejected by `clap`, before any listener is
-    /// bound, rather than binding something the user did not ask for.
-    #[test]
-    fn rejects_mappings_that_are_not_bind_local_name() {
-        for text in ["", "9304", "9304:", ":admin", "9304:Admin", "9304:-admin", "host:80:admin"] {
-            assert!(text.parse::<Mapping>().is_err(), "`{text}` was accepted as a forward mapping");
-        }
-    }
-
-    /// A zero local port asks the operating system to choose one, which is why the bound
-    /// address is read back from the listener rather than trusted from the mapping.
-    #[test]
-    fn accepts_an_ephemeral_local_port() {
-        let mapping: Mapping = "0:admin-http".parse().unwrap();
-        assert_eq!(mapping.bind, "127.0.0.1:0".parse().unwrap());
-        assert_eq!(mapping.remote, "admin-http");
-    }
-
-    #[test]
-    fn parses_idle_timeouts() {
-        assert_eq!("30s".parse(), Ok(IdleTimeout::After(Duration::from_secs(30))));
-        assert_eq!("5m".parse(), Ok(IdleTimeout::After(Duration::from_secs(300))));
-        assert_eq!("1h".parse(), Ok(IdleTimeout::After(Duration::from_secs(3600))));
-        assert_eq!("300".parse(), Ok(IdleTimeout::After(Duration::from_secs(300))));
-        assert_eq!(DEFAULT_IDLE_TIMEOUT.parse(), Ok(IdleTimeout::After(Duration::from_secs(300))));
-
-        for text in ["0", "0s", "0m", "off", "never"] {
-            assert_eq!(text.parse(), Ok(IdleTimeout::Never), "`{text}` did not disable the idle timeout");
-        }
-        for text in ["", "s", "-1", "5 m", "5min", "1d", "1e3", "18446744073709551615h"] {
-            assert!(text.parse::<IdleTimeout>().is_err(), "`{text}` was accepted as a duration");
-        }
-    }
-
-    /// The idle timeout is read from client-side forward activity, so the clock has to start when
-    /// the last forward ends rather than when any one of them does.
-    #[tokio::test(start_paused = true)]
-    async fn the_idle_clock_starts_with_the_last_forward() {
-        let activity = ForwardActivity::new(2);
-        assert_eq!(activity.idle_for(), Some(Duration::ZERO));
-
-        let first = activity.try_start().expect("within the limit");
-        let second = activity.try_start().expect("within the limit");
-        assert!(activity.try_start().is_none(), "the client went past its forwarding limit");
-        assert_eq!(activity.idle_for(), None);
-
-        drop(first);
-        assert_eq!(activity.idle_for(), None, "a forward that was still running counted as idle");
-        tokio::time::advance(Duration::from_secs(10)).await;
-        drop(second);
-        assert_eq!(activity.idle_for(), Some(Duration::ZERO), "the idle clock did not start with the last forward");
-
-        tokio::time::advance(Duration::from_secs(5)).await;
-        assert_eq!(activity.idle_for(), Some(Duration::from_secs(5)));
-        activity.restart_idle_clock();
-        assert_eq!(activity.idle_for(), Some(Duration::ZERO), "the idle clock was not restarted");
-    }
-
-    fn advertised(id: u16, name: &str, info: &str) -> AdvertisedForward {
-        AdvertisedForward { id, name: name.to_string(), info: info.to_string() }
-    }
-
-    /// Runs the server half of the v1 authentication exchange, replying with `catalog`.
-    ///
-    /// The stub verifies the proof rather than trusting it, so a client that stopped binding its
-    /// frame to the connection would fail these tests instead of quietly skipping the step.
-    /// Returns the pairing key the client proved and the transport it proved it over.
-    async fn answer_authentication(
-        connection: &Connection,
-        server: EndpointId,
-        catalog: &[AdvertisedForward],
-    ) -> (EndpointId, EndpointId) {
-        let transport = connection.remote_id();
-        let (mut send, mut recv) = connection.accept_bi().await.unwrap();
-        let frame = recv.read_to_end(AUTH_FRAME_LEN).await.unwrap();
-        let frame = AuthFrame::parse(&frame).expect("the client sent a malformed authentication frame");
-        let binding = auth_binding(connection, server, transport).unwrap();
-        let pairing = frame.verify(&binding).expect("the client sent an invalid authentication proof");
-        send.write_all(&encode_forwards(catalog).unwrap()).await.unwrap();
-        send.finish().unwrap();
-        (pairing, transport)
-    }
-
-    /// A server that authenticates a client and answers with a fixed catalog, which is all a
-    /// client needs to dial, and nothing more.
-    async fn stub_server(catalog: Vec<AdvertisedForward>) -> Endpoint {
-        let (endpoint, _) = reporting_stub_server(catalog).await;
-        endpoint
-    }
-
-    /// A [`stub_server`] that also reports the pairing key and transport of every connection.
-    async fn reporting_stub_server(
-        catalog: Vec<AdvertisedForward>,
-    ) -> (Endpoint, std::sync::mpsc::Receiver<(EndpointId, EndpointId)>) {
-        let endpoint = Endpoint::builder(presets::N0DisableRelay)
-            .clear_address_lookup()
-            .alpns(vec![ALPN.to_vec()])
-            .bind()
-            .await
-            .unwrap();
-        let (report, joined) = std::sync::mpsc::channel();
-        let serving = endpoint.clone();
-        let server = endpoint.id();
-        tokio::spawn(async move {
-            while let Some(incoming) = serving.accept().await {
-                let Ok(connection) = incoming.await else {
-                    continue;
-                };
-                let catalog = catalog.clone();
-                let report = report.clone();
-                tokio::spawn(async move {
-                    report.send(answer_authentication(&connection, server, &catalog).await).ok();
-                    // The connection handle has to outlive authentication or dropping it would
-                    // close the very session the client is about to use.
-                    while connection.accept_bi().await.is_ok() {}
-                });
-            }
-        });
-        (endpoint, joined)
-    }
-
-    /// Advertises one catalog on the first connection and another after that connection is
-    /// closed. Its one-stream transport budget lets the test hold the first connection at
-    /// `open_bi`, making the retry deterministic.
-    async fn changing_stub_server(
-        first_catalog: Vec<AdvertisedForward>,
-        later_catalog: Vec<AdvertisedForward>,
-    ) -> (Endpoint, CancellationToken, oneshot::Receiver<()>) {
-        let endpoint = Endpoint::builder(presets::N0DisableRelay)
-            .clear_address_lookup()
-            .alpns(vec![ALPN.to_vec()])
-            .transport_config(transport_config(1))
-            .bind()
-            .await
-            .unwrap();
-        let close_first = CancellationToken::new();
-        let closing = close_first.clone();
-        let (blocker_ready, blocked) = oneshot::channel();
-        let serving = endpoint.clone();
-        let server = endpoint.id();
-        tokio::spawn(async move {
-            let mut first = true;
-            let mut blocker_ready = Some(blocker_ready);
-            while let Some(incoming) = serving.accept().await {
-                let Ok(connection) = incoming.await else {
-                    continue;
-                };
-                if first {
-                    first = false;
-                    answer_authentication(&connection, server, &first_catalog).await;
-
-                    // Authentication returned the connection's only stream credit, so this
-                    // second stream takes it again and parks the client's next `open_bi`.
-                    let held = connection.accept_bi().await.unwrap();
-                    blocker_ready.take().unwrap().send(()).unwrap();
-                    closing.cancelled().await;
-                    connection.close(VarInt::from_u32(CLIENT_CLOSE_CODE), b"replace session");
-                    drop(held);
-                    continue;
-                }
-
-                let catalog = later_catalog.clone();
-                tokio::spawn(async move {
-                    answer_authentication(&connection, server, &catalog).await;
-                    while connection.accept_bi().await.is_ok() {}
-                });
-            }
-        });
-        (endpoint, close_first, blocked)
-    }
-
-    async fn stub_tunnel(server: &Endpoint, wanted: Vec<&str>) -> Rc<Tunnel> {
-        stub_tunnel_with_pairing(server, wanted, SecretKey::generate()).await
-    }
-
-    async fn stub_tunnel_with_pairing(server: &Endpoint, wanted: Vec<&str>, pairing: SecretKey) -> Rc<Tunnel> {
-        let lookup = MemoryLookup::new();
-        lookup.add_endpoint_info(server.addr());
-        let endpoint = Endpoint::builder(presets::N0DisableRelay)
-            .clear_address_lookup()
-            .address_lookup(lookup)
-            .secret_key(SecretKey::generate())
-            .transport_config(transport_config(0))
-            .bind()
-            .await
-            .unwrap();
-        Rc::new(Tunnel {
-            endpoint,
-            pairing,
-            server: server.id(),
-            wanted: wanted.into_iter().map(str::to_string).collect(),
-            session: Mutex::new(None),
-            failed_at: Cell::new(None),
-            forwards_running: TaskTracker::new(),
-        })
-    }
-
-    /// The whole point of the lazy connection: nothing is dialled until a forward needs it, the
-    /// connection is handed back once none does, and the next forward gets a fresh one.
-    #[tokio::test]
-    async fn dials_on_demand_and_closes_when_idle() {
-        const IDLE: Duration = Duration::from_millis(200);
-
-        timeout(Duration::from_secs(30), async {
-            let server = stub_server(vec![advertised(7, "admin-http", "System controller")]).await;
-            let tunnel = stub_tunnel(&server, vec!["admin-http"]).await;
-            let activity = ForwardActivity::new(1);
-            assert!(tunnel.session.lock().await.is_none(), "the tunnel dialled before a forward asked it to");
-
-            let local = tokio::task::LocalSet::new();
-            local
-                .run_until(async {
-                    let watching = tokio::task::spawn_local(close_when_idle(tunnel.clone(), activity.clone(), IDLE));
-                    // Activity covers the dial, exactly as `listen` tracks it across `open`.
-                    let active_forward = activity.try_start().expect("within the limit");
-                    let session = tunnel.session().await.unwrap();
-                    assert_eq!(
-                        session.forward_id("admin-http").unwrap(),
-                        7,
-                        "the catalog did not come back from the dial"
-                    );
-
-                    sleep(IDLE * 5).await;
-                    assert!(
-                        tunnel.session.lock().await.is_some(),
-                        "the connection was closed while a forward was still running"
-                    );
-
-                    drop(active_forward);
-                    sleep(IDLE * 5).await;
-                    assert!(tunnel.session.lock().await.is_none(), "the idle connection was not closed");
-                    assert!(session.connection.close_reason().is_some(), "the idle connection was dropped, not closed");
-
-                    let active_forward = activity.try_start().expect("within the limit");
-                    let session = tunnel.session().await.unwrap();
-                    assert!(
-                        session.connection.close_reason().is_none(),
-                        "the redial did not produce a live connection"
-                    );
-                    drop(active_forward);
-                    watching.abort();
-                    assert!(watching.await.unwrap_err().is_cancelled());
-                })
-                .await;
-
-            tunnel.endpoint.close().await;
-            server.close().await;
-        })
-        .await
-        .expect("lazy connection scenario timed out");
-    }
-
-    /// A mapping the server will not serve used to be caught at start-up. It now has to fail its
-    /// own forward, and only its own, with the same explanation.
-    #[tokio::test]
-    async fn an_unserved_name_fails_only_its_own_forward() {
-        timeout(Duration::from_secs(30), async {
-            let server = stub_server(vec![advertised(7, "admin-http", "System controller")]).await;
-            let tunnel = stub_tunnel(&server, vec!["admin-http", "missing"]).await;
-            let (tcp, _peer) = tcp_pair().await;
-            let peer = tcp.local_addr().unwrap();
-
-            let err = open(tunnel.clone(), tcp, peer, "missing").await.expect_err("an unserved name was forwarded");
-            assert!(format!("{err:#}").contains("the server does not serve `missing`"), "unhelpful error: {err:#}");
-
-            let session = tunnel.session().await.unwrap();
-            assert_eq!(session.forward_id("admin-http").unwrap(), 7, "the served catalog was lost with the failure");
-
-            tunnel.endpoint.close().await;
-            server.close().await;
-        })
-        .await
-        .expect("unserved port scenario timed out");
-    }
-
-    /// A retry gets a fresh catalog. The name resolved on the old connection must therefore be
-    /// validated again before a stream is opened on its replacement.
-    #[tokio::test]
-    async fn a_retried_forward_obeys_the_replacement_sessions_catalog() {
-        timeout(Duration::from_secs(30), async {
-            let (server, close_first, blocker_ready) = changing_stub_server(
-                vec![advertised(7, "admin-http", "Old")],
-                vec![advertised(1, "admin-http", "New")],
-            )
-            .await;
-            let tunnel = stub_tunnel(&server, vec!["admin-http"]).await;
-            let first = tunnel.session().await.unwrap();
-            assert_eq!(first.forward_id("admin-http").unwrap(), 7);
-
-            let (mut blocker_send, _blocker_recv) = first.connection.open_bi().await.unwrap();
-            blocker_send.write_all(&[0xff]).await.unwrap();
-            blocker_ready.await.unwrap();
-
-            let close = async {
-                // `biased` polls the opening future first, and this yield lets it park on the
-                // exhausted stream budget before the server closes the old connection.
-                tokio::task::yield_now().await;
-                close_first.cancel();
-            };
-            let (opened, ()) = tokio::join!(biased; open_forward_stream(&tunnel, "admin-http"), close);
-            let (id, _, _) = opened.expect("the replacement session lost the named forward");
-            assert_eq!(id, 1, "the replacement session reused the stale forward ID");
-
-            tunnel.endpoint.close().await;
-            server.close().await;
-        })
-        .await
-        .expect("session replacement scenario timed out");
-    }
-
-    /// The whole point of the split: a stored pairing key authorises the client, while every
-    /// endpoint it binds is a throwaway transport identity that the server never authorises.
-    #[tokio::test]
-    async fn each_bind_gets_a_fresh_transport_key_under_one_pairing_key() {
-        timeout(Duration::from_secs(30), async {
-            let server = stub_server(Vec::new()).await;
-            let pairing = SecretKey::generate();
-
-            let first = stub_tunnel_with_pairing(&server, Vec::new(), pairing.clone()).await;
-            let second = stub_tunnel_with_pairing(&server, Vec::new(), pairing.clone()).await;
-
-            assert_ne!(first.endpoint.id(), second.endpoint.id(), "two binds shared a transport key");
-            assert_ne!(first.endpoint.id(), pairing.public(), "the pairing key was used as a transport key");
-            assert_ne!(second.endpoint.id(), pairing.public(), "the pairing key was used as a transport key");
-            assert_eq!(first.pairing.public(), second.pairing.public(), "the pairing key was not shared");
-
-            first.endpoint.close().await;
-            second.endpoint.close().await;
-            server.close().await;
-        })
-        .await
-        .expect("transport key scenario timed out");
-    }
-
-    /// A proof is bound to one connection, so reconnecting has to produce a new one. The
-    /// endpoint is not rebound for it, which is what keeps a reconnect cheap.
-    #[tokio::test]
-    async fn a_reconnect_reuses_the_endpoint_and_proves_the_pairing_key_again() {
-        timeout(Duration::from_secs(30), async {
-            let (server, joined) = reporting_stub_server(vec![advertised(7, "admin-http", "")]).await;
-            let pairing = SecretKey::generate();
-            let tunnel = stub_tunnel_with_pairing(&server, vec!["admin-http"], pairing.clone()).await;
-
-            let first = tunnel.session().await.unwrap();
-            tunnel.disconnect().await;
-            let second = tunnel.session().await.unwrap();
-            assert!(first.connection.close_reason().is_some(), "the first connection was not replaced");
-            assert!(second.connection.close_reason().is_none());
-
-            // Each connection had to carry its own valid proof, since the stub verifies one per
-            // connection and panics on a proof that does not bind to it.
-            let joined: Vec<_> = std::iter::from_fn(|| joined.try_recv().ok()).collect();
-            assert_eq!(joined.len(), 2, "the reconnect did not authenticate again");
-            assert_eq!(joined[0], (pairing.public(), tunnel.endpoint.id()));
-            assert_eq!(joined[1], (pairing.public(), tunnel.endpoint.id()), "the reconnect rebound the endpoint");
-
-            tunnel.endpoint.close().await;
-            server.close().await;
-        })
-        .await
-        .expect("reconnect scenario timed out");
-    }
-
-    /// The diagnostic for a refused client is the one thing that tells an operator what to put
-    /// in the configuration, so it has to name the pairing token and the field it belongs in,
-    /// never the ephemeral transport ID the server does not authorise.
-    #[tokio::test]
-    async fn an_unauthorised_client_is_told_its_pairing_token() {
-        timeout(Duration::from_secs(30), async {
-            let endpoint = Endpoint::builder(presets::N0DisableRelay)
-                .clear_address_lookup()
-                .alpns(vec![ALPN.to_vec()])
-                .bind()
-                .await
-                .unwrap();
-            let refusing = endpoint.clone();
-            tokio::spawn(async move {
-                while let Some(incoming) = refusing.accept().await {
-                    let Ok(connection) = incoming.await else {
-                        continue;
-                    };
-                    connection.close(VarInt::from_u32(CLOSE_UNAUTHORISED), b"not authorised");
-                }
-            });
-
-            let pairing = SecretKey::generate();
-            let tunnel = stub_tunnel_with_pairing(&endpoint, Vec::new(), pairing.clone()).await;
-            let Err(err) = tunnel.session().await else {
-                panic!("a refused client dialled successfully");
-            };
-            let err = format!("{err:#}");
-
-            assert!(err.contains(&pairing.public().to_string()), "the pairing token was not reported: {err}");
-            assert!(err.contains("token"), "the config field was not named: {err}");
-            assert!(!err.contains(&tunnel.endpoint.id().to_string()), "the transport ID was offered as the credential");
-
-            tunnel.endpoint.close().await;
-            endpoint.close().await;
-        })
-        .await
-        .expect("unauthorised diagnostic scenario timed out");
-    }
-
-    async fn tcp_pair() -> (TcpStream, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let connect = TcpStream::connect(listener.local_addr().unwrap());
-        let accept = listener.accept();
-        let (near, far) = tokio::join!(connect, accept);
-        (near.unwrap(), far.unwrap().0)
-    }
-}
+mod tests;

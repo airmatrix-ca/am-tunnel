@@ -29,7 +29,6 @@ bytes = "1"
 mimalloc = { version = "0.1.52", features = ["override"] }
 
 
-[profile.dist]
-inherits = "release"
+[profile.release]
 lto = "fat"
 codegen-units = 1

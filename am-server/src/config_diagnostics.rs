@@ -14,10 +14,7 @@ struct Diagnostic {
 
 /// Renders all TOML errors as plain annotated source snippets.
 pub fn render(source: &str, path: &Path, errors: &[Error]) -> String {
-    let diagnostics: Vec<_> = errors
-        .iter()
-        .map(|error| from_toml_error(error, source))
-        .collect();
+    let diagnostics: Vec<_> = errors.iter().map(|error| from_toml_error(error, source)).collect();
     let groups: Vec<_> = diagnostics
         .iter()
         .map(|diagnostic| {
@@ -29,12 +26,9 @@ pub fn render(source: &str, path: &Path, errors: &[Error]) -> String {
             if let Some(label) = &diagnostic.label {
                 primary = primary.label(label);
             }
-            let mut snippet = Snippet::source(source)
-                .path(path.to_string_lossy())
-                .annotation(primary);
+            let mut snippet = Snippet::source(source).path(path.to_string_lossy()).annotation(primary);
             if let Some((span, label)) = &diagnostic.secondary {
-                snippet = snippet
-                    .annotation(AnnotationKind::Context.span(span.clone()).label(label));
+                snippet = snippet.annotation(AnnotationKind::Context.span(span.clone()).label(label));
             }
             title.element(snippet)
         })
@@ -44,12 +38,8 @@ pub fn render(source: &str, path: &Path, errors: &[Error]) -> String {
 }
 
 fn from_toml_error(error: &Error, source: &str) -> Diagnostic {
-    let mut diagnostic = Diagnostic {
-        message: error.message_with_path(source),
-        span: None,
-        label: None,
-        secondary: None,
-    };
+    let mut diagnostic =
+        Diagnostic { message: error.message_with_path(source), span: None, label: None, secondary: None };
     if let Some((span, text)) = error.primary_label() {
         diagnostic.span = Some(span.range());
         if !text.is_empty() {
