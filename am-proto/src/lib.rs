@@ -1,14 +1,22 @@
 //! Wire protocol shared by the `am-server` and `am-client` binaries.
 //!
-//! A client holds one iroh connection to a server and opens one bidirectional stream per TCP
-//! connection. Every stream starts with a one byte kind:
+//! A client holds one iroh connection to a server. The first bidirectional stream of every
+//! connection authenticates the client, and one further stream is opened per TCP connection.
+//! Every stream starts with a one byte kind:
 //!
-//! - [`STREAM_QUERY`] asks which named forwards the client may open. The server replies with the
-//!   names, descriptions, and compact IDs assigned to them, then finishes the stream.
+//! - [`STREAM_AUTH_QUERY`] carries the client's proof that it holds a configured pairing key,
+//!   in the fixed size frame described by [`AuthFrame`]. It is only valid as the first stream
+//!   of a connection. The server replies with the names, descriptions, and compact IDs of the
+//!   forwards that pairing key may open, then finishes the stream.
 //! - [`STREAM_OPEN`] is followed by a big endian `u16` forward ID. The server dials the backend
 //!   mapped to that ID, after which the stream carries raw TCP bytes in both directions.
 //!
-//! A server that will not serve a stream resets it with one of the `RESET_` codes.
+//! iroh authenticates the two *transport* endpoints, whose keys are ephemeral on the client
+//! side. The authentication frame is what binds a connection to a client's persistent pairing
+//! key, so authorization never depends on a transport identifier.
+//!
+//! A server that will not serve a stream resets it with one of the `RESET_` codes. A server that
+//! will not serve a connection at all closes it with one of the `CLOSE_` codes.
 
 use std::{
     collections::HashSet,
@@ -23,8 +31,11 @@ use std::{
 use bytes::{Buf, Bytes, BytesMut};
 use futures_util::StreamExt;
 use iroh::{
-    TransportAddr,
-    endpoint::{Connection, PathEvent, QuicTransportConfig, ReadError, RecvStream, SendStream, VarInt, WriteError},
+    EndpointId, SecretKey, Signature, TransportAddr,
+    endpoint::{
+        Connection, ExportKeyingMaterialError, PathEvent, QuicTransportConfig, ReadError, RecvStream, SendStream,
+        VarInt, WriteError,
+    },
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -32,7 +43,12 @@ use tokio::{
 };
 
 /// ALPN identifying this protocol.
-pub const ALPN: &[u8] = b"am-tunnel/0";
+///
+/// This, [`AUTH_EXPORTER_LABEL`], and [`AUTH_SIGNATURE_DOMAIN`] are one versioned set. Any
+/// incompatible revision of client authentication has to change all three together, so that a
+/// peer speaking the older version fails ALPN negotiation rather than having its proof
+/// reinterpreted under different rules.
+pub const ALPN: &[u8] = b"am-tunnel/1";
 
 /// Maximum byte length of a forward's lowercase ASCII name.
 pub const MAX_FORWARD_NAME_LEN: usize = 63;
@@ -40,7 +56,7 @@ pub const MAX_FORWARD_NAME_LEN: usize = 63;
 /// Maximum byte length of one UTF-8 forward description.
 pub const MAX_FORWARD_INFO_LEN: usize = u16::MAX as usize;
 
-/// Maximum encoded size of a catalog returned by [`STREAM_QUERY`].
+/// Maximum encoded size of a catalog returned by [`STREAM_AUTH_QUERY`].
 pub const MAX_CATALOG_SIZE: usize = STREAM_RECEIVE_WINDOW as usize;
 
 /// Bidirectional streams one connection may have open at once.
@@ -67,11 +83,34 @@ pub const STREAM_RECEIVE_WINDOW: u32 = 4 * 1024 * 1024;
 /// Maximum amount of stream data retained locally while waiting for acknowledgement.
 pub const SEND_WINDOW: u64 = RECEIVE_WINDOW as u64;
 
-/// Stream kind asking which named forwards the client may open.
-pub const STREAM_QUERY: u8 = 0;
+/// Stream kind proving a pairing key and asking which named forwards it may open.
+///
+/// Valid only as the first stream of a connection. Afterwards it is an unknown ordinary kind.
+pub const STREAM_AUTH_QUERY: u8 = 0;
 
 /// Stream kind opening a forward to one of the server's backends.
 pub const STREAM_OPEN: u8 = 1;
+
+/// TLS exporter label the connection binding is derived under.
+pub const AUTH_EXPORTER_LABEL: &[u8] = b"am-tunnel-client-auth-v1";
+
+/// Domain the connection binding is prefixed with before it is signed.
+pub const AUTH_SIGNATURE_DOMAIN: &[u8] = b"am-tunnel-client-auth-signature-v1\0";
+
+/// Byte length of the exporter output that binds a proof to one connection.
+pub const AUTH_BINDING_LEN: usize = 32;
+
+/// Byte length of the exporter context, the two endpoint IDs of the connection.
+pub const AUTH_CONTEXT_LEN: usize = 64;
+
+/// Byte length of a pairing public key.
+pub const AUTH_PUBLIC_KEY_LEN: usize = 32;
+
+/// Byte length of the signature over the domain-prefixed binding.
+pub const AUTH_SIGNATURE_LEN: usize = 64;
+
+/// Byte length of a complete authentication frame, which has no length prefix.
+pub const AUTH_FRAME_LEN: usize = 1 + AUTH_PUBLIC_KEY_LEN + AUTH_SIGNATURE_LEN;
 
 /// Reset code for an ID with no forward configured.
 pub const RESET_UNKNOWN_FORWARD: u32 = 1;
@@ -87,6 +126,9 @@ pub const RESET_PROTOCOL: u32 = 4;
 
 /// Reset code for a server whose global stream limit has been reached.
 pub const RESET_BUSY: u32 = 5;
+
+/// Connection close code for an authentication exchange the server could not make sense of.
+pub const CLOSE_PROTOCOL: u32 = 400;
 
 /// Connection close code for a client the server does not know.
 pub const CLOSE_UNAUTHORISED: u32 = 403;
@@ -117,6 +159,170 @@ impl fmt::Display for CatalogError {
 
 impl std::error::Error for CatalogError {}
 
+/// Bytes signed by a pairing key: [`AUTH_SIGNATURE_DOMAIN`] followed by the connection binding.
+const AUTH_SIGNATURE_INPUT_LEN: usize = AUTH_SIGNATURE_DOMAIN.len() + AUTH_BINDING_LEN;
+
+/// A connection whose TLS session would not export binding material.
+///
+/// Kept apart from [`AuthFrameError`] and [`ProofError`] so that a server can tell a local
+/// failure from a peer sending nonsense, and a rejected proof from either of them.
+#[derive(PartialEq, Eq, Debug)]
+pub struct BindingError(ExportKeyingMaterialError);
+
+impl fmt::Display for BindingError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("the connection would not export the authentication binding")
+    }
+}
+
+impl std::error::Error for BindingError {}
+
+/// An authentication frame that is not [`AUTH_FRAME_LEN`] bytes of the expected shape.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AuthFrameError(&'static str);
+
+impl fmt::Display for AuthFrameError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for AuthFrameError {}
+
+/// A well-formed frame whose signature does not verify against this connection's binding.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ProofError;
+
+impl fmt::Display for ProofError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("the authentication proof does not verify on this connection")
+    }
+}
+
+impl std::error::Error for ProofError {}
+
+/// Assembles the exporter context, which is the connection's two endpoint IDs.
+///
+/// The server comes first whichever peer computes it, so that both derive the same bytes without
+/// having to agree on who is dialling.
+pub fn auth_context(server: EndpointId, client_transport: EndpointId) -> [u8; AUTH_CONTEXT_LEN] {
+    let mut context = [0u8; AUTH_CONTEXT_LEN];
+    context[..AUTH_PUBLIC_KEY_LEN].copy_from_slice(server.as_bytes());
+    context[AUTH_PUBLIC_KEY_LEN..].copy_from_slice(client_transport.as_bytes());
+    context
+}
+
+/// Derives the value binding an authentication proof to this one connection.
+///
+/// The bytes come from the established TLS session, so a proof captured from one connection
+/// cannot be replayed on another even between the same two endpoints.
+///
+/// # Errors
+///
+/// Returns [`BindingError`] when the connection's TLS session will not export keying material.
+pub fn auth_binding(
+    connection: &Connection,
+    server: EndpointId,
+    client_transport: EndpointId,
+) -> Result<[u8; AUTH_BINDING_LEN], BindingError> {
+    let context = auth_context(server, client_transport);
+    let mut binding = [0u8; AUTH_BINDING_LEN];
+    match connection.export_keying_material(&mut binding, AUTH_EXPORTER_LABEL, &context) {
+        Ok(()) => Ok(binding),
+        Err(err) => Err(BindingError(err)),
+    }
+}
+
+/// Assembles the exact bytes a pairing key signs.
+pub fn auth_signature_input(binding: &[u8; AUTH_BINDING_LEN]) -> [u8; AUTH_SIGNATURE_INPUT_LEN] {
+    let mut input = [0u8; AUTH_SIGNATURE_INPUT_LEN];
+    input[..AUTH_SIGNATURE_DOMAIN.len()].copy_from_slice(AUTH_SIGNATURE_DOMAIN);
+    input[AUTH_SIGNATURE_DOMAIN.len()..].copy_from_slice(binding);
+    input
+}
+
+/// Encodes the frame proving `pairing` consented to this connection.
+///
+/// # Errors
+///
+/// Returns [`BindingError`] when the connection's TLS session will not export keying material.
+pub fn sign_auth_frame(
+    connection: &Connection,
+    pairing: &SecretKey,
+    server: EndpointId,
+    client_transport: EndpointId,
+) -> Result<[u8; AUTH_FRAME_LEN], BindingError> {
+    let binding = auth_binding(connection, server, client_transport)?;
+    Ok(encode_auth_frame(pairing, &binding))
+}
+
+/// Encodes an authentication frame for an already-derived binding.
+pub fn encode_auth_frame(pairing: &SecretKey, binding: &[u8; AUTH_BINDING_LEN]) -> [u8; AUTH_FRAME_LEN] {
+    let signature = pairing.sign(&auth_signature_input(binding));
+    let mut frame = [0u8; AUTH_FRAME_LEN];
+    frame[0] = STREAM_AUTH_QUERY;
+    frame[1..1 + AUTH_PUBLIC_KEY_LEN].copy_from_slice(pairing.public().as_bytes());
+    frame[1 + AUTH_PUBLIC_KEY_LEN..].copy_from_slice(&signature.to_bytes());
+    frame
+}
+
+/// The claim a client makes on the first stream of a connection.
+///
+/// Parsing establishes only that the frame is well formed. [`AuthFrame::verify`] is what turns
+/// the claimed key into an authenticated one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AuthFrame {
+    pairing_key: EndpointId,
+    signature: Signature,
+}
+
+impl AuthFrame {
+    /// Parses an exactly [`AUTH_FRAME_LEN`] byte frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AuthFrameError`] for a frame of the wrong length, one that does not start with
+    /// [`STREAM_AUTH_QUERY`], or one whose public key is not a valid curve point.
+    pub fn parse(bytes: &[u8]) -> Result<AuthFrame, AuthFrameError> {
+        let framing = AuthFrameError("an authentication frame is exactly 97 bytes");
+        let Some((kind, rest)) = bytes.split_first() else {
+            return Err(framing);
+        };
+        let Some((key, rest)) = rest.split_first_chunk::<AUTH_PUBLIC_KEY_LEN>() else {
+            return Err(framing);
+        };
+        // The empty remainder is what rejects a frame with anything appended to it.
+        let Some((signature, [])) = rest.split_first_chunk::<AUTH_SIGNATURE_LEN>() else {
+            return Err(framing);
+        };
+        if *kind != STREAM_AUTH_QUERY {
+            return Err(AuthFrameError("the first stream of a connection must be an authentication frame"));
+        }
+        let Ok(pairing_key) = EndpointId::from_bytes(key) else {
+            return Err(AuthFrameError("the authentication frame carries an invalid public key"));
+        };
+        Ok(AuthFrame { pairing_key, signature: Signature::from_bytes(signature) })
+    }
+
+    /// The key this frame claims, which has proved nothing until [`AuthFrame::verify`] passes.
+    pub fn claimed_key(&self) -> EndpointId {
+        self.pairing_key
+    }
+
+    /// Returns the pairing key once its signature over `binding` verifies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProofError`] when the signature does not verify, which includes every frame
+    /// replayed from a different connection.
+    pub fn verify(&self, binding: &[u8; AUTH_BINDING_LEN]) -> Result<EndpointId, ProofError> {
+        match self.pairing_key.verify(&auth_signature_input(binding), &self.signature) {
+            Ok(()) => Ok(self.pairing_key),
+            Err(_) => Err(ProofError),
+        }
+    }
+}
+
 /// Whether a name is a lowercase ASCII slug suitable for config and CLI use.
 pub fn valid_forward_name(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -141,12 +347,21 @@ const QUIC_READ_BATCH: usize = 32;
 /// Builds the QUIC transport configuration for an endpoint.
 ///
 /// `accepted_streams` is how many bidirectional streams the peer may have open toward this
-/// endpoint at once. The server passes [`STREAMS_PER_CONNECTION`]; the client passes zero,
-/// since a server never opens a stream toward it.
+/// endpoint at once. The client passes zero, since a server never opens a stream toward it.
+///
+/// The server passes one, which is enough for authentication and nothing else, and raises the
+/// grant to [`STREAMS_PER_CONNECTION`] with `Connection::set_max_concurrent_bi_streams` once a
+/// connection has proved a configured pairing key. An unauthenticated peer therefore cannot get
+/// a second stream accepted, whatever it does with its first.
+///
+/// The protocol never sends application datagrams. Disabling them keeps QUIC from advertising
+/// and allocating receive queues that no application task would ever drain.
 pub fn transport_config(accepted_streams: u32) -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(VarInt::from_u32(accepted_streams))
         .max_concurrent_uni_streams(VarInt::from_u32(0))
+        .datagram_receive_buffer_size(None)
+        .datagram_send_buffer_size(0)
         .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW))
         .receive_window(VarInt::from_u32(RECEIVE_WINDOW))
         .send_window(SEND_WINDOW)
@@ -622,7 +837,115 @@ mod tests {
     fn accepts_the_largest_individual_description() {
         let forward =
             AdvertisedForward { id: u16::MAX, name: "maximum".into(), info: "x".repeat(MAX_FORWARD_INFO_LEN) };
-        assert_eq!(decode_forwards(&encode_forwards(&[forward.clone()]).unwrap()), Ok(vec![forward]));
+        assert_eq!(decode_forwards(&encode_forwards(std::slice::from_ref(&forward)).unwrap()), Ok(vec![forward]));
+    }
+
+    /// Around half of all 32-byte strings decompress to no curve point, so a short scan always
+    /// finds one. Searching beats hard-coding a value that depends on the curve implementation.
+    fn not_a_curve_point() -> [u8; AUTH_PUBLIC_KEY_LEN] {
+        for seed in 0..=u8::MAX {
+            let bytes = [seed; AUTH_PUBLIC_KEY_LEN];
+            if EndpointId::from_bytes(&bytes).is_err() {
+                return bytes;
+            }
+        }
+        panic!("every scanned byte string was a valid public key");
+    }
+
+    #[test]
+    fn auth_frames_round_trip_at_exactly_ninety_seven_bytes() {
+        let pairing = SecretKey::generate();
+        let binding = [7u8; AUTH_BINDING_LEN];
+        let frame = encode_auth_frame(&pairing, &binding);
+
+        assert_eq!(frame.len(), 97);
+        assert_eq!(frame[0], STREAM_AUTH_QUERY);
+        assert_eq!(&frame[1..33], pairing.public().as_bytes());
+
+        let parsed = AuthFrame::parse(&frame).unwrap();
+        assert_eq!(parsed.claimed_key(), pairing.public());
+        assert_eq!(parsed.verify(&binding), Ok(pairing.public()));
+    }
+
+    #[test]
+    fn rejects_malformed_auth_frames() {
+        let pairing = SecretKey::generate();
+        let frame = encode_auth_frame(&pairing, &[0u8; AUTH_BINDING_LEN]);
+
+        assert!(AuthFrame::parse(&frame[..AUTH_FRAME_LEN - 1]).is_err(), "a truncated frame was accepted");
+        assert!(AuthFrame::parse(&[frame.as_slice(), &[0]].concat()).is_err(), "a trailing byte was accepted");
+        assert!(AuthFrame::parse(&[]).is_err(), "an empty frame was accepted");
+
+        let mut wrong_kind = frame;
+        wrong_kind[0] = STREAM_OPEN;
+        assert!(AuthFrame::parse(&wrong_kind).is_err(), "a non-authentication kind was accepted");
+
+        let mut bad_key = frame;
+        bad_key[1..1 + AUTH_PUBLIC_KEY_LEN].copy_from_slice(&not_a_curve_point());
+        assert!(AuthFrame::parse(&bad_key).is_err(), "an invalid public key was accepted");
+    }
+
+    /// A proof is worth nothing unless it is pinned to the connection that produced it, to the
+    /// server it was made for, and to the key that made it. Each of those is changed in turn.
+    #[test]
+    fn a_proof_verifies_only_against_its_own_binding() {
+        let pairing = SecretKey::generate();
+        let binding = [3u8; AUTH_BINDING_LEN];
+        let frame = AuthFrame::parse(&encode_auth_frame(&pairing, &binding)).unwrap();
+        assert_eq!(frame.verify(&binding), Ok(pairing.public()));
+
+        let mut altered = binding;
+        altered[0] ^= 1;
+        assert_eq!(frame.verify(&altered), Err(ProofError), "a proof verified against a different binding");
+
+        let mut impersonated = encode_auth_frame(&pairing, &binding);
+        impersonated[1..1 + AUTH_PUBLIC_KEY_LEN].copy_from_slice(SecretKey::generate().public().as_bytes());
+        let impersonated = AuthFrame::parse(&impersonated).unwrap();
+        assert_eq!(impersonated.verify(&binding), Err(ProofError), "a signature verified under another key");
+
+        let server = SecretKey::generate().public();
+        let client = SecretKey::generate().public();
+        assert_ne!(auth_context(server, client), auth_context(client, server), "the context is not ordered");
+        assert_eq!(&auth_context(server, client)[..32], server.as_bytes(), "the server is not named first");
+    }
+
+    /// Both peers have to derive the same 32 bytes without exchanging them, and a proof made on
+    /// one connection has to be worthless on the next one between the very same two endpoints.
+    #[tokio::test]
+    async fn a_connection_binding_is_shared_by_both_peers_and_unique_to_the_connection() {
+        timeout(Duration::from_secs(30), async {
+            let pair = Pair::new().await;
+            let (server, client) = (pair.server.id(), pair.client.id());
+
+            let from_client = auth_binding(&pair.from_client, server, client).unwrap();
+            let from_server = auth_binding(&pair.from_server, server, pair.from_server.remote_id()).unwrap();
+            assert_eq!(from_client, from_server, "the two peers derived different bindings");
+
+            let pairing = SecretKey::generate();
+            let frame = AuthFrame::parse(&sign_auth_frame(&pair.from_client, &pairing, server, client).unwrap())
+                .expect("the signed frame did not parse");
+            assert_eq!(frame.verify(&from_server), Ok(pairing.public()));
+
+            // The wrong server or the wrong client in the context yields unrelated bytes, which
+            // is what stops a proof made for one server being presented to another.
+            let stranger = SecretKey::generate().public();
+            assert_ne!(auth_binding(&pair.from_client, stranger, client).unwrap(), from_client);
+            assert_ne!(auth_binding(&pair.from_client, server, stranger).unwrap(), from_client);
+
+            let accept = async { pair.server.accept().await.unwrap().await.unwrap() };
+            let (second, from_server) = tokio::join!(pair.client.connect(pair.server.addr(), ALPN), accept);
+            let second = auth_binding(&second.unwrap(), server, client).unwrap();
+            assert_ne!(second, from_client, "two connections shared one binding");
+            assert_eq!(
+                frame.verify(&auth_binding(&from_server, server, from_server.remote_id()).unwrap()),
+                Err(ProofError),
+                "a captured proof replayed onto a second connection"
+            );
+
+            pair.close().await;
+        })
+        .await
+        .expect("connection binding scenario timed out");
     }
 
     #[test]
@@ -829,6 +1152,30 @@ mod tests {
         })
         .await
         .expect("configured stream limit scenario timed out");
+    }
+
+    /// The tunnel protocol only uses streams. Leaving QUIC datagrams at their default would give
+    /// every connection a receive queue that neither binary reads, including before authentication.
+    #[tokio::test]
+    async fn the_configured_transport_does_not_advertise_datagrams() {
+        timeout(Duration::from_secs(30), async {
+            let pair = Pair::configured().await;
+
+            assert_eq!(pair.from_client.max_datagram_size(), None, "the server advertised datagram support");
+            assert_eq!(pair.from_server.max_datagram_size(), None, "the client advertised datagram support");
+            assert!(
+                pair.from_client.send_datagram(Bytes::from_static(b"unused")).is_err(),
+                "the server accepted an application datagram"
+            );
+            assert!(
+                pair.from_server.send_datagram(Bytes::from_static(b"unused")).is_err(),
+                "the client accepted an application datagram"
+            );
+
+            pair.close().await;
+        })
+        .await
+        .expect("datagram configuration scenario timed out");
     }
 
     /// The aggregate window must not leave an individual TCP forward stuck at noq's smaller

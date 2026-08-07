@@ -5,14 +5,14 @@ mod identity;
 use std::{cell::Cell, fmt::Write as _, io, net::SocketAddr, rc::Rc, str::FromStr, time::Duration};
 
 use am_proto::{
-    ALPN, AdvertisedForward, CLOSE_UNAUTHORISED, MAX_CATALOG_SIZE, PathKind, PathWatch, STREAM_OPEN, STREAM_QUERY,
-    STREAMS_PER_CONNECTION, decode_forwards, forward_bidi, reset_code, reset_reason, transport_config,
+    ALPN, AdvertisedForward, CLOSE_UNAUTHORISED, MAX_CATALOG_SIZE, PathKind, PathWatch, STREAM_OPEN,
+    STREAMS_PER_CONNECTION, decode_forwards, forward_bidi, reset_code, reset_reason, sign_auth_frame, transport_config,
     valid_forward_name, watch_connection_path,
 };
 use clap::{Parser, Subcommand};
 use identity::IdentityStore;
 use iroh::{
-    Endpoint, EndpointId,
+    Endpoint, EndpointId, SecretKey,
     address_lookup::{DnsAddressLookup, PkarrResolver},
     endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt, presets},
 };
@@ -42,7 +42,7 @@ const CLIENT_CLOSE_CODE: u32 = 0;
 #[derive(Parser)]
 #[command(about = "Map named forwards served by an am-server onto local TCP listeners")]
 struct Args {
-    /// Directory holding one private client identity per server.
+    /// Directory holding one private pairing key per server.
     #[clap(long, global = true, value_name = "PATH")]
     identity_dir: Option<std::path::PathBuf>,
 
@@ -54,12 +54,12 @@ struct Args {
 enum Command {
     /// Join a server and serve the requested forward mappings.
     ///
-    /// A private client identity is created on first use and reused for this server.
+    /// A private pairing key is created on first use and reused for this server.
     Join(JoinArgs),
-    /// Create or show the client identity to authorise on one server.
-    Identity(ServerArgs),
-    /// List server public keys and the client public key used for each.
-    Identities,
+    /// Create or show the pairing token to authorise on one server.
+    Pair(ServerArgs),
+    /// List server public keys and the pairing token used for each.
+    Pairings,
     /// List the named forwards this client may open on one server.
     Forwards(ServerArgs),
 }
@@ -83,7 +83,7 @@ struct JoinArgs {
 
 #[derive(Parser)]
 struct ServerArgs {
-    /// Public key of the server this identity is for.
+    /// Public key of the server this pairing key is for.
     #[clap(long)]
     server: EndpointId,
 }
@@ -236,25 +236,30 @@ fn forwards_entry(args: ServerArgs, identities: IdentityStore) -> Result<()> {
     runtime.block_on(task).expect("Forward discovery panicked")
 }
 
-async fn client_endpoint(identity: iroh::SecretKey) -> Result<Endpoint> {
+/// Binds a client endpoint under a transport key generated for this bind alone.
+///
+/// The key is never persisted and never leaves this process: it identifies the transport to iroh
+/// and nothing more. Authorization travels in the authentication frame instead, so two processes
+/// sharing one pairing key still present distinct transport endpoints to the server.
+async fn client_endpoint() -> Result<Endpoint> {
     // `presets::N0` also installs a `PkarrPublisher`. A client sets no ALPNs and is never
-    // dialled, so publishing would expose a lasting key-to-address record unnecessarily.
+    // dialled, so publishing would expose a key-to-address record unnecessarily.
     Ok(Endpoint::builder(presets::N0)
         .clear_address_lookup()
         .address_lookup(PkarrResolver::n0_dns())
         .address_lookup(DnsAddressLookup::n0_dns())
-        .secret_key(identity)
+        .secret_key(SecretKey::generate())
         .transport_config(transport_config(0))
         .bind()
         .await?)
 }
 
 async fn list_forwards(args: ServerArgs, identities: IdentityStore) -> Result<()> {
-    let identity = identities.get(args.server)?;
-    let endpoint = client_endpoint(identity).await?;
+    let pairing = identities.get(args.server)?;
+    let endpoint = client_endpoint().await?;
     let mut catalog = timeout(DIAL_TIMEOUT, async {
         let connection = endpoint.connect(args.server, ALPN).await?;
-        let catalog = query(&connection, endpoint.id()).await;
+        let catalog = authenticate_and_query(&connection, &pairing, endpoint.id()).await;
         connection.close(VarInt::from_u32(CLIENT_CLOSE_CODE), b"catalog listed");
         catalog
     })
@@ -328,15 +333,15 @@ fn main() {
     let args = Args::parse();
     let result = IdentityStore::discover(args.identity_dir).and_then(|identities| match args.command {
         Command::Join(args) => join_entry(args, identities),
-        Command::Identity(args) => {
-            let key = identities.get(args.server)?;
+        Command::Pair(args) => {
+            let pairing = identities.get(args.server)?;
             println!("server public key: {}", args.server);
-            println!("client public key: {}", key.public());
+            println!("pairing token: {}", pairing.public());
             Ok(())
         }
-        Command::Identities => {
-            for (server, client) in identities.list()? {
-                println!("{server} -> {client}");
+        Command::Pairings => {
+            for (server, token) in identities.list()? {
+                println!("{server} -> {token}");
             }
             Ok(())
         }
@@ -357,9 +362,10 @@ async fn join(args: JoinArgs, identities: IdentityStore) -> Result<()> {
     if args.forwards.is_empty() {
         bail_any!("no forward mappings given, pass at least one -d LOCAL:NAME");
     }
-    let identity = identities.get(args.server)?;
-    // The endpoint retains address resolvers but does not publish this client-only identity.
-    let endpoint = client_endpoint(identity).await?;
+    let pairing = identities.get(args.server)?;
+    // One endpoint serves the whole process: reconnects reuse it, and a forwarded TCP connection
+    // is a stream on its connection rather than an endpoint of its own.
+    let endpoint = client_endpoint().await?;
     let mut wanted = Vec::with_capacity(args.forwards.len());
     for mapping in &args.forwards {
         wanted.push(mapping.remote.clone());
@@ -368,6 +374,7 @@ async fn join(args: JoinArgs, identities: IdentityStore) -> Result<()> {
     wanted.dedup();
     let tunnel = Rc::new(Tunnel {
         endpoint,
+        pairing,
         server: args.server,
         wanted,
         session: Mutex::new(None),
@@ -442,6 +449,9 @@ impl Session {
 /// Holds the connection to the server, dialling it on demand and replacing it once it closes.
 struct Tunnel {
     endpoint: Endpoint,
+    /// Signs a fresh proof for every connection this endpoint makes, and is never the key the
+    /// endpoint itself is bound to.
+    pairing: SecretKey,
     server: EndpointId,
     /// Remote names the listeners map, checked against what each dial reports.
     wanted: Vec<String>,
@@ -482,22 +492,23 @@ impl Tunnel {
         Ok(session)
     }
 
-    /// Dials the server and asks it which named forwards this client may open.
+    /// Dials the server, proves the pairing key, and asks which named forwards it may open.
     ///
     /// The catalog is what the client uses to check its mappings. Asking on
     /// every dial keeps that check, and means a client that reconnects picks up a server whose
-    /// forwards have changed since.
+    /// forwards have changed since. The proof is bound to the connection that carries it, so
+    /// each reconnect signs a new one rather than presenting the previous connection's.
     async fn dial(&self) -> Result<Session> {
         let connection = self.endpoint.connect(self.server, ALPN).await?;
         let path = watch_path(&connection, self.server);
-        kvlog::info!("connected", server = %self.server);
-        let mut catalog = match query(&connection, self.endpoint.id()).await {
+        let mut catalog = match authenticate_and_query(&connection, &self.pairing, self.endpoint.id()).await {
             Ok(catalog) => catalog,
             Err(err) => {
-                connection.close(VarInt::from_u32(CLIENT_CLOSE_CODE), b"query failed");
+                connection.close(VarInt::from_u32(CLIENT_CLOSE_CODE), b"authentication failed");
                 return Err(err);
             }
         };
+        kvlog::info!("connected", server = %self.server, transport = %self.endpoint.id());
         // The wire format does not promise an order. Normalising once makes name resolution
         // logarithmic and keeps diagnostics deterministic.
         catalog.sort_by(|left, right| left.name.cmp(&right.name));
@@ -552,16 +563,27 @@ async fn close_when_idle(tunnel: Rc<Tunnel>, slots: ForwardSlots, after: Duratio
     }
 }
 
-async fn query(connection: &Connection, client: EndpointId) -> Result<Vec<AdvertisedForward>> {
+/// Proves the pairing key on the connection's first stream and reads back the catalog.
+///
+/// A complete catalog body is the server's only success signal, so an empty one means an
+/// authorised client that may open nothing rather than a failure.
+async fn authenticate_and_query(
+    connection: &Connection,
+    pairing: &SecretKey,
+    transport: EndpointId,
+) -> Result<Vec<AdvertisedForward>> {
+    let frame = sign_auth_frame(connection, pairing, connection.remote_id(), transport).anyerr()?;
     let (mut send, mut recv) = connection.open_bi().await.anyerr()?;
-    send.write_all(&[STREAM_QUERY]).await.anyerr()?;
+    send.write_all(&frame).await.anyerr()?;
     send.finish().anyerr()?;
     let body = match recv.read_to_end(MAX_CATALOG_SIZE).await {
         Ok(body) => body,
         Err(err) => {
             if unauthorised(connection) {
                 bail_any!(
-                    "the server has not authorised client public key {client}; add it to a [client.<name>] section"
+                    "the server has not authorised pairing token {}; \
+                     add it as `token` in one of its [client.<name>] sections",
+                    pairing.public()
                 );
             }
             return Err(err).anyerr();
@@ -717,7 +739,7 @@ fn watch_path(connection: &Connection, server: EndpointId) -> PathWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use am_proto::encode_forwards;
+    use am_proto::{AUTH_FRAME_LEN, AuthFrame, auth_binding, encode_forwards};
     use iroh::address_lookup::memory::MemoryLookup;
     use tokio::sync::oneshot;
 
@@ -832,35 +854,63 @@ mod tests {
         AdvertisedForward { id, name: name.to_string(), info: info.to_string() }
     }
 
-    /// A server that answers [`STREAM_QUERY`] with a fixed catalog, which is all a client
-    /// needs to dial, and nothing more.
+    /// Runs the server half of the v1 authentication exchange, replying with `catalog`.
+    ///
+    /// The stub verifies the proof rather than trusting it, so a client that stopped binding its
+    /// frame to the connection would fail these tests instead of quietly skipping the step.
+    /// Returns the pairing key the client proved and the transport it proved it over.
+    async fn answer_authentication(
+        connection: &Connection,
+        server: EndpointId,
+        catalog: &[AdvertisedForward],
+    ) -> (EndpointId, EndpointId) {
+        let transport = connection.remote_id();
+        let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+        let frame = recv.read_to_end(AUTH_FRAME_LEN).await.unwrap();
+        let frame = AuthFrame::parse(&frame).expect("the client sent a malformed authentication frame");
+        let binding = auth_binding(connection, server, transport).unwrap();
+        let pairing = frame.verify(&binding).expect("the client sent an invalid authentication proof");
+        send.write_all(&encode_forwards(catalog).unwrap()).await.unwrap();
+        send.finish().unwrap();
+        (pairing, transport)
+    }
+
+    /// A server that authenticates a client and answers with a fixed catalog, which is all a
+    /// client needs to dial, and nothing more.
     async fn stub_server(catalog: Vec<AdvertisedForward>) -> Endpoint {
+        let (endpoint, _) = reporting_stub_server(catalog).await;
+        endpoint
+    }
+
+    /// A [`stub_server`] that also reports the pairing key and transport of every connection.
+    async fn reporting_stub_server(
+        catalog: Vec<AdvertisedForward>,
+    ) -> (Endpoint, std::sync::mpsc::Receiver<(EndpointId, EndpointId)>) {
         let endpoint = Endpoint::builder(presets::N0DisableRelay)
             .clear_address_lookup()
             .alpns(vec![ALPN.to_vec()])
             .bind()
             .await
             .unwrap();
+        let (report, joined) = std::sync::mpsc::channel();
         let serving = endpoint.clone();
+        let server = endpoint.id();
         tokio::spawn(async move {
             while let Some(incoming) = serving.accept().await {
                 let Ok(connection) = incoming.await else {
                     continue;
                 };
                 let catalog = catalog.clone();
+                let report = report.clone();
                 tokio::spawn(async move {
-                    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
-                        let mut kind = [0u8; 1];
-                        if recv.read_exact(&mut kind).await.is_err() || kind[0] != STREAM_QUERY {
-                            continue;
-                        }
-                        send.write_all(&encode_forwards(&catalog).unwrap()).await.ok();
-                        send.finish().ok();
-                    }
+                    report.send(answer_authentication(&connection, server, &catalog).await).ok();
+                    // The connection handle has to outlive authentication or dropping it would
+                    // close the very session the client is about to use.
+                    while connection.accept_bi().await.is_ok() {}
                 });
             }
         });
-        endpoint
+        (endpoint, joined)
     }
 
     /// Advertises one catalog on the first connection and another after that connection is
@@ -881,6 +931,7 @@ mod tests {
         let closing = close_first.clone();
         let (blocker_ready, blocked) = oneshot::channel();
         let serving = endpoint.clone();
+        let server = endpoint.id();
         tokio::spawn(async move {
             let mut first = true;
             let mut blocker_ready = Some(blocker_ready);
@@ -890,17 +941,10 @@ mod tests {
                 };
                 if first {
                     first = false;
-                    let (mut send, mut recv) = connection.accept_bi().await.unwrap();
-                    let mut kind = [0u8; 1];
-                    recv.read_exact(&mut kind).await.unwrap();
-                    assert_eq!(kind[0], STREAM_QUERY);
-                    send.write_all(&encode_forwards(&first_catalog).unwrap()).await.unwrap();
-                    send.finish().unwrap();
-                    drop(send);
-                    drop(recv);
+                    answer_authentication(&connection, server, &first_catalog).await;
 
-                    // This stream consumes the connection's only bidirectional stream credit.
-                    // Keeping it alive parks the client's next `open_bi` until we close.
+                    // Authentication returned the connection's only stream credit, so this
+                    // second stream takes it again and parks the client's next `open_bi`.
                     let held = connection.accept_bi().await.unwrap();
                     blocker_ready.take().unwrap().send(()).unwrap();
                     closing.cancelled().await;
@@ -911,14 +955,8 @@ mod tests {
 
                 let catalog = later_catalog.clone();
                 tokio::spawn(async move {
-                    while let Ok((mut send, mut recv)) = connection.accept_bi().await {
-                        let mut kind = [0u8; 1];
-                        if recv.read_exact(&mut kind).await.is_err() || kind[0] != STREAM_QUERY {
-                            continue;
-                        }
-                        send.write_all(&encode_forwards(&catalog).unwrap()).await.ok();
-                        send.finish().ok();
-                    }
+                    answer_authentication(&connection, server, &catalog).await;
+                    while connection.accept_bi().await.is_ok() {}
                 });
             }
         });
@@ -926,17 +964,23 @@ mod tests {
     }
 
     async fn stub_tunnel(server: &Endpoint, wanted: Vec<&str>) -> Rc<Tunnel> {
+        stub_tunnel_with_pairing(server, wanted, SecretKey::generate()).await
+    }
+
+    async fn stub_tunnel_with_pairing(server: &Endpoint, wanted: Vec<&str>, pairing: SecretKey) -> Rc<Tunnel> {
         let lookup = MemoryLookup::new();
         lookup.add_endpoint_info(server.addr());
         let endpoint = Endpoint::builder(presets::N0DisableRelay)
             .clear_address_lookup()
             .address_lookup(lookup)
+            .secret_key(SecretKey::generate())
             .transport_config(transport_config(0))
             .bind()
             .await
             .unwrap();
         Rc::new(Tunnel {
             endpoint,
+            pairing,
             server: server.id(),
             wanted: wanted.into_iter().map(str::to_string).collect(),
             session: Mutex::new(None),
@@ -1047,6 +1091,99 @@ mod tests {
         })
         .await
         .expect("session replacement scenario timed out");
+    }
+
+    /// The whole point of the split: a stored pairing key authorises the client, while every
+    /// endpoint it binds is a throwaway transport identity that the server never authorises.
+    #[tokio::test]
+    async fn each_bind_gets_a_fresh_transport_key_under_one_pairing_key() {
+        timeout(Duration::from_secs(30), async {
+            let server = stub_server(Vec::new()).await;
+            let pairing = SecretKey::generate();
+
+            let first = stub_tunnel_with_pairing(&server, Vec::new(), pairing.clone()).await;
+            let second = stub_tunnel_with_pairing(&server, Vec::new(), pairing.clone()).await;
+
+            assert_ne!(first.endpoint.id(), second.endpoint.id(), "two binds shared a transport key");
+            assert_ne!(first.endpoint.id(), pairing.public(), "the pairing key was used as a transport key");
+            assert_ne!(second.endpoint.id(), pairing.public(), "the pairing key was used as a transport key");
+            assert_eq!(first.pairing.public(), second.pairing.public(), "the pairing key was not shared");
+
+            first.endpoint.close().await;
+            second.endpoint.close().await;
+            server.close().await;
+        })
+        .await
+        .expect("transport key scenario timed out");
+    }
+
+    /// A proof is bound to one connection, so reconnecting has to produce a new one. The
+    /// endpoint is not rebound for it, which is what keeps a reconnect cheap.
+    #[tokio::test]
+    async fn a_reconnect_reuses_the_endpoint_and_proves_the_pairing_key_again() {
+        timeout(Duration::from_secs(30), async {
+            let (server, joined) = reporting_stub_server(vec![advertised(7, "admin-http", "")]).await;
+            let pairing = SecretKey::generate();
+            let tunnel = stub_tunnel_with_pairing(&server, vec!["admin-http"], pairing.clone()).await;
+
+            let first = tunnel.connection().await.unwrap();
+            tunnel.disconnect().await;
+            let second = tunnel.connection().await.unwrap();
+            assert!(first.connection.close_reason().is_some(), "the first connection was not replaced");
+            assert!(second.connection.close_reason().is_none());
+
+            // Each connection had to carry its own valid proof, since the stub verifies one per
+            // connection and panics on a proof that does not bind to it.
+            let joined: Vec<_> = std::iter::from_fn(|| joined.try_recv().ok()).collect();
+            assert_eq!(joined.len(), 2, "the reconnect did not authenticate again");
+            assert_eq!(joined[0], (pairing.public(), tunnel.endpoint.id()));
+            assert_eq!(joined[1], (pairing.public(), tunnel.endpoint.id()), "the reconnect rebound the endpoint");
+
+            tunnel.endpoint.close().await;
+            server.close().await;
+        })
+        .await
+        .expect("reconnect scenario timed out");
+    }
+
+    /// The diagnostic for a refused client is the one thing that tells an operator what to put
+    /// in the configuration, so it has to name the pairing token and the field it belongs in,
+    /// never the ephemeral transport ID the server does not authorise.
+    #[tokio::test]
+    async fn an_unauthorised_client_is_told_its_pairing_token() {
+        timeout(Duration::from_secs(30), async {
+            let endpoint = Endpoint::builder(presets::N0DisableRelay)
+                .clear_address_lookup()
+                .alpns(vec![ALPN.to_vec()])
+                .bind()
+                .await
+                .unwrap();
+            let refusing = endpoint.clone();
+            tokio::spawn(async move {
+                while let Some(incoming) = refusing.accept().await {
+                    let Ok(connection) = incoming.await else {
+                        continue;
+                    };
+                    connection.close(VarInt::from_u32(CLOSE_UNAUTHORISED), b"not authorised");
+                }
+            });
+
+            let pairing = SecretKey::generate();
+            let tunnel = stub_tunnel_with_pairing(&endpoint, Vec::new(), pairing.clone()).await;
+            let Err(err) = tunnel.connection().await else {
+                panic!("a refused client dialled successfully");
+            };
+            let err = format!("{err:#}");
+
+            assert!(err.contains(&pairing.public().to_string()), "the pairing token was not reported: {err}");
+            assert!(err.contains("token"), "the config field was not named: {err}");
+            assert!(!err.contains(&tunnel.endpoint.id().to_string()), "the transport ID was offered as the credential");
+
+            tunnel.endpoint.close().await;
+            endpoint.close().await;
+        })
+        .await
+        .expect("unauthorised diagnostic scenario timed out");
     }
 
     async fn tcp_pair() -> (TcpStream, TcpStream) {

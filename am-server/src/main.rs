@@ -11,15 +11,15 @@ use std::{
 };
 
 use am_proto::{
-    ALPN, AdvertisedForward, CLOSE_BUSY, CLOSE_UNAUTHORISED, PathKind, PathWatch, RESET_BUSY, RESET_FORBIDDEN,
-    RESET_PROTOCOL, RESET_UNKNOWN_FORWARD, RESET_UNREACHABLE, STREAM_OPEN, STREAM_QUERY, STREAMS_PER_CONNECTION,
-    encode_forwards, forward_bidi, transport_config, watch_connection_path,
+    ALPN, AUTH_FRAME_LEN, AdvertisedForward, AuthFrame, CLOSE_BUSY, CLOSE_PROTOCOL, CLOSE_UNAUTHORISED, PathKind,
+    PathWatch, RESET_BUSY, RESET_FORBIDDEN, RESET_PROTOCOL, RESET_UNKNOWN_FORWARD, RESET_UNREACHABLE, STREAM_OPEN,
+    STREAMS_PER_CONNECTION, auth_binding, encode_forwards, forward_bidi, transport_config, watch_connection_path,
 };
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use iroh::{
     Endpoint, EndpointId, SecretKey,
-    endpoint::{AfterHandshakeOutcome, Connection, EndpointHooks, Incoming, RecvStream, SendStream, VarInt, presets},
+    endpoint::{Connection, Incoming, RecvStream, SendStream, VarInt, presets},
     protocol::{AcceptError, IncomingFilterOutcome, ProtocolHandler, Router},
 };
 use n0_error::{Result, StdResultExt, bail_any};
@@ -34,6 +34,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const BACKEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECTION_LIMIT: usize = 128;
@@ -119,12 +120,9 @@ async fn serve(path: &Path) -> Result<()> {
     }
     let key = config.key.clone();
     let server = Arc::new(Server::new(config)?);
-    let endpoint = Endpoint::builder(presets::N0)
-        .secret_key(key)
-        .transport_config(transport_config(STREAMS_PER_CONNECTION))
-        .hooks(Admission { server: server.clone() })
-        .bind()
-        .await?;
+    // One inbound stream is all an unauthenticated peer gets. `Handler::accept` raises the grant
+    // to `STREAMS_PER_CONNECTION` once a connection has proved a configured pairing key.
+    let endpoint = Endpoint::builder(presets::N0).secret_key(key).transport_config(transport_config(1)).bind().await?;
 
     if timeout(ONLINE_TIMEOUT, endpoint.online()).await.is_err() {
         kvlog::warn!("no home relay yet, continuing anyway");
@@ -236,11 +234,11 @@ struct Snapshot {
     clients: HashMap<EndpointId, Arc<Client>>,
 }
 
-/// State keyed by identity rather than by configuration generation.
+/// State keyed by pairing key rather than by configuration generation.
 ///
 /// A forward name that is deleted keeps its ID reserved so that re-adding it later cannot make a
 /// stale client reach a different backend. Client budgets are held weakly: active configuration,
-/// connections, and streams keep them alive, while later reloads prune identities no longer in
+/// connections, and streams keep them alive, while later reloads prune pairing keys no longer in
 /// use. A reload that fails partway may reserve forward IDs for names it went on to reject, which
 /// costs nothing but the reservation.
 #[derive(Debug, Default)]
@@ -263,17 +261,17 @@ impl Registry {
         Ok(id)
     }
 
-    /// Returns the live budget belonging to this client public key, or creates its first one.
-    fn slots_for(&mut self, id: EndpointId) -> Arc<ClientSlots> {
-        if let Some(slots) = self.client_slots.get(&id).and_then(Weak::upgrade) {
+    /// Returns the live budget belonging to this pairing key, or creates its first one.
+    fn slots_for(&mut self, pairing_key: EndpointId) -> Arc<ClientSlots> {
+        if let Some(slots) = self.client_slots.get(&pairing_key).and_then(Weak::upgrade) {
             return slots;
         }
         let slots = Arc::new(ClientSlots::new());
-        self.client_slots.insert(id, Arc::downgrade(&slots));
+        self.client_slots.insert(pairing_key, Arc::downgrade(&slots));
         slots
     }
 
-    /// Drops identities whose configuration, connections, and streams no longer hold a budget.
+    /// Drops pairing keys whose configuration, connections, and streams no longer hold a budget.
     fn prune_client_slots(&mut self) {
         self.client_slots.retain(|_, slots| slots.strong_count() > 0);
     }
@@ -291,16 +289,18 @@ struct Forward {
 #[derive(Debug)]
 struct Client {
     name: String,
-    id: EndpointId,
+    /// The key this client signs its connection proofs with, never a transport endpoint ID.
+    pairing_key: EndpointId,
     profile: Arc<AccessProfile>,
     slots: Arc<ClientSlots>,
 }
 
-/// The share of the server one client identity may hold at once.
+/// The share of the server one pairing key may hold at once.
 ///
 /// These are what stop one client denying service to the others, either by reconnecting in a loop
-/// or simply by opening every forward it is allowed. They belong to the public key rather than to
-/// a configuration generation, so a reload never resets or duplicates a budget.
+/// or simply by opening every forward it is allowed. They belong to the pairing key rather than to
+/// a configuration generation, so a reload never resets or duplicates a budget, and two processes
+/// sharing one pairing key draw on one budget however many transport endpoints they bind.
 #[derive(Debug)]
 struct ClientSlots {
     connection_slots: Arc<Semaphore>,
@@ -427,8 +427,9 @@ fn build_snapshot(registry: &mut Registry, config: config::Config) -> Result<Sna
                 }
             }
         };
-        let slots = registry.slots_for(client.id);
-        clients.insert(client.id, Arc::new(Client { name: client.name, id: client.id, profile, slots }));
+        let pairing_key = client.pairing_key;
+        let slots = registry.slots_for(pairing_key);
+        clients.insert(pairing_key, Arc::new(Client { name: client.name, pairing_key, profile, slots }));
     }
 
     Ok(Snapshot { forwards, advertised, clients })
@@ -456,8 +457,8 @@ impl Server {
         self.config.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    fn access(&self, id: EndpointId) -> Option<Arc<Client>> {
-        self.snapshot().access(id)
+    fn access(&self, pairing_key: EndpointId) -> Option<Arc<Client>> {
+        self.snapshot().access(pairing_key)
     }
 
     /// Re-reads the configuration file and swaps it in, returning what changed.
@@ -490,8 +491,8 @@ impl Server {
 }
 
 impl Snapshot {
-    fn access(&self, id: EndpointId) -> Option<Arc<Client>> {
-        self.clients.get(&id).cloned()
+    fn access(&self, pairing_key: EndpointId) -> Option<Arc<Client>> {
+        self.clients.get(&pairing_key).cloned()
     }
 
     fn forward(&self, id: u16) -> Option<&Forward> {
@@ -532,7 +533,7 @@ impl Changes {
         changes.clients_removed = missing_from(&new, &old);
         // Profiles are rebuilt by every reload, so they are compared by the grants they carry.
         changes.clients_changed = differing(&old, &new, |old, new| {
-            old.id != new.id || old.profile.allowed.as_deref() != new.profile.allowed.as_deref()
+            old.pairing_key != new.pairing_key || old.profile.allowed.as_deref() != new.profile.allowed.as_deref()
         });
         changes
     }
@@ -576,24 +577,108 @@ fn differing<T: Copy>(old: &BTreeMap<&str, T>, new: &BTreeMap<&str, T>, differs:
     names
 }
 
-/// Rejects clients that are not in the configuration before a connection is established.
-#[derive(Debug)]
-struct Admission {
-    server: Arc<Server>,
+/// What a connection earned by proving it holds a configured pairing key.
+struct Authenticated {
+    /// The identity every later authorization decision and every log line names.
+    pairing_key: EndpointId,
+    /// Captured here rather than looked up per stream so that removing and re-adding a client
+    /// mid-connection cannot move the permits this connection already holds onto a fresh
+    /// semaphore, which would let it hold two budgets' worth of the server at once.
+    budget: Arc<ClientSlots>,
+    _connection_permit: ClientPermit,
 }
 
-impl EndpointHooks for Admission {
-    async fn after_handshake<'a>(&'a self, conn: &'a Connection) -> AfterHandshakeOutcome {
-        let id = conn.remote_id();
-        if self.server.access(id).is_some() {
-            return AfterHandshakeOutcome::Accept;
+/// Runs the first stream of a connection, which carries the client's proof of a pairing key.
+///
+/// Returns [`None`] having already closed the connection when the peer does not authenticate, so
+/// a caller holding an [`Authenticated`] knows the connection has earned everything it needs to
+/// be served. `transport` names the connection's ephemeral endpoint for diagnostics only; it is
+/// consulted once more, to build the exporter context, and never for an authorization decision.
+async fn authenticate(server: &Server, connection: &Connection, transport: EndpointId) -> Option<Authenticated> {
+    // One timeout covers accepting the stream and reading the whole frame, so a peer cannot
+    // stretch the exchange out by dribbling the frame in a byte at a time.
+    let exchange = async {
+        let (send, mut recv) = connection.accept_bi().await.anyerr()?;
+        let frame = recv.read_to_end(AUTH_FRAME_LEN).await.anyerr()?;
+        Ok::<_, n0_error::AnyError>((send, frame))
+    };
+    let exchanged = tokio::select! {
+        biased;
+        _ = server.stop_accepting_streams.cancelled() => return None,
+        exchanged = timeout(AUTH_TIMEOUT, exchange) => exchanged,
+    };
+    let (mut send, frame) = match exchanged {
+        Ok(Ok(exchanged)) => exchanged,
+        Ok(Err(err)) => {
+            kvlog::warn!("connection refused, unreadable authentication", transport = %transport, error = %err);
+            connection.close(VarInt::from_u32(CLOSE_PROTOCOL), b"malformed authentication");
+            return None;
         }
-        kvlog::warn!("rejected unknown client", client = %id);
-        AfterHandshakeOutcome::Reject {
-            error_code: VarInt::from_u32(CLOSE_UNAUTHORISED),
-            reason: b"not authorised".to_vec(),
+        Err(_) => {
+            kvlog::warn!("connection refused, authentication timed out", transport = %transport);
+            connection.close(VarInt::from_u32(CLOSE_PROTOCOL), b"authentication timed out");
+            return None;
         }
+    };
+    let frame = match AuthFrame::parse(&frame) {
+        Ok(frame) => frame,
+        Err(err) => {
+            kvlog::warn!("connection refused, malformed authentication", transport = %transport, error = %err);
+            connection.close(VarInt::from_u32(CLOSE_PROTOCOL), b"malformed authentication");
+            return None;
+        }
+    };
+    let binding = match auth_binding(connection, server.identity, transport) {
+        Ok(binding) => binding,
+        Err(err) => {
+            kvlog::error!("connection refused, no connection binding", transport = %transport, error = %err);
+            connection.close(VarInt::from_u32(CLOSE_PROTOCOL), b"no connection binding");
+            return None;
+        }
+    };
+
+    // Verified before the configuration is consulted, and both failures close with the same
+    // public reason, so the wire does not tell a peer which of the two checks it failed.
+    let Ok(pairing_key) = frame.verify(&binding) else {
+        kvlog::warn!(
+            "connection refused, invalid authentication proof",
+            transport = %transport,
+            client = %frame.claimed_key(),
+        );
+        connection.close(VarInt::from_u32(CLOSE_UNAUTHORISED), b"not authorised");
+        return None;
+    };
+    let Some(access) = server.access(pairing_key) else {
+        kvlog::warn!("connection refused, unknown client", transport = %transport, client = %pairing_key);
+        connection.close(VarInt::from_u32(CLOSE_UNAUTHORISED), b"not authorised");
+        return None;
+    };
+    let budget = access.slots.clone();
+    let Ok(connection_permit) = budget.take(Slot::Connection) else {
+        kvlog::warn!(
+            "connection refused, client connection limit reached",
+            transport = %transport,
+            client = %pairing_key,
+            name = access.name.as_str(),
+        );
+        connection.close(VarInt::from_u32(CLOSE_BUSY), b"client connection limit reached");
+        return None;
+    };
+    kvlog::info!("client connected", client = %pairing_key, name = access.name.as_str(), transport = %transport);
+
+    // A complete catalog body is itself the success signal, so there is no separate status byte
+    // to keep in step with it. An authorised client with no forwards receives an empty one.
+    let replied = async {
+        send.write_chunk(access.catalog().clone()).await.anyerr()?;
+        send.finish().anyerr()
+    };
+    if let Err(err) = replied.await {
+        kvlog::warn!("authentication reply failed", client = %pairing_key, transport = %transport, error = %err);
+        return None;
     }
+    drop(send);
+    connection.set_max_concurrent_bi_streams(VarInt::from_u32(STREAMS_PER_CONNECTION));
+    Some(Authenticated { pairing_key, budget, _connection_permit: connection_permit })
 }
 
 /// Hands connections for [`ALPN`] to the [`Server`].
@@ -607,32 +692,19 @@ impl ProtocolHandler for Handler {
         if server.stop_accepting_streams.is_cancelled() {
             return Ok(());
         }
-        let id = connection.remote_id();
+        let transport = connection.remote_id();
+        // Taken before authentication rather than after it, so the number of peers that can sit
+        // in the authentication exchange at once is bounded by the same server-wide limit.
         let Ok(_connection_permit) = server.connection_slots.clone().try_acquire_owned() else {
-            kvlog::warn!("connection refused, server connection limit reached", client = %id);
+            kvlog::warn!("connection refused, server connection limit reached", transport = %transport);
             connection.close(VarInt::from_u32(CLOSE_BUSY), b"connection limit reached");
             return Ok(());
         };
-        // `Admission` rejects unknown clients during the handshake, so this normally cannot fail.
-        // A reload landing between that and here can still withdraw what it accepted on.
-        let Some(access) = server.access(id) else {
-            kvlog::warn!("connection refused, client is no longer authorised", client = %id);
-            connection.close(VarInt::from_u32(CLOSE_UNAUTHORISED), b"not authorised");
+        let Some(authenticated) = authenticate(server, &connection, transport).await else {
             return Ok(());
         };
-        let Ok(_client_permit) = access.slots.take(Slot::Connection) else {
-            kvlog::warn!(
-                "connection refused, client connection limit reached",
-                client = %id,
-                name = access.name.as_str(),
-            );
-            connection.close(VarInt::from_u32(CLOSE_BUSY), b"client connection limit reached");
-            return Ok(());
-        };
-        kvlog::info!("client connected", client = %id, name = access.name.as_str());
-        let path = watch_path(&connection, id);
-        // Everything below re-reads authorization per stream. This one only settled the budget.
-        drop(access);
+        let id = authenticated.pairing_key;
+        let path = watch_path(&connection, transport);
 
         loop {
             let accepted = tokio::select! {
@@ -643,7 +715,7 @@ impl ProtocolHandler for Handler {
             let (send, recv) = match accepted {
                 Ok(streams) => streams,
                 Err(err) => {
-                    kvlog::info!("client disconnected", client = %id, reason = %err);
+                    kvlog::info!("client disconnected", client = %id, transport = %transport, reason = %err);
                     return Ok(());
                 }
             };
@@ -655,16 +727,16 @@ impl ProtocolHandler for Handler {
             // Settle the client's resource budget when the stream is accepted, but do not carry
             // this access decision into the request. `stream` authorises again after reading the
             // complete header so a reload can still revoke a pre-opened stream.
-            let Some(budget) = server.access(id) else {
+            let Some(access) = server.access(id) else {
                 kvlog::warn!("stream refused, client is no longer authorised", client = %id);
                 reject(send, recv, RESET_FORBIDDEN);
                 continue;
             };
-            let Ok(client_stream_permit) = budget.slots.take(Slot::Stream) else {
+            let Ok(client_stream_permit) = authenticated.budget.take(Slot::Stream) else {
                 kvlog::warn!(
                     "stream refused, client forwarding limit reached",
                     client = %id,
-                    name = budget.name.as_str(),
+                    name = access.name.as_str(),
                 );
                 reject(send, recv, RESET_BUSY);
                 continue;
@@ -702,7 +774,7 @@ async fn stream(
     server: Arc<Server>,
     client: EndpointId,
     path: PathWatch,
-    mut send: SendStream,
+    send: SendStream,
     mut recv: RecvStream,
 ) -> Result<()> {
     let mut kind = [0u8; 1];
@@ -719,30 +791,27 @@ async fn stream(
             return Ok(());
         }
     }
-    let forward_id = match kind[0] {
-        STREAM_QUERY => None,
-        STREAM_OPEN => {
-            let mut id = [0u8; 2];
-            match timeout(STREAM_HEADER_TIMEOUT, recv.read_exact(&mut id)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    kvlog::warn!("malformed open header", client = %client, error = %err);
-                    reject(send, recv, RESET_PROTOCOL);
-                    return Ok(());
-                }
-                Err(_) => {
-                    kvlog::warn!("open header timed out", client = %client);
-                    reject(send, recv, RESET_PROTOCOL);
-                    return Ok(());
-                }
-            }
-            Some(u16::from_be_bytes(id))
-        }
-        _ => {
+    // Authentication is the first stream of a connection and nothing else. Every stream that
+    // reaches here opens a forward, including a second authentication attempt.
+    if kind[0] != STREAM_OPEN {
+        kvlog::warn!("unexpected stream kind", client = %client, kind = u32::from(kind[0]));
+        reject(send, recv, RESET_PROTOCOL);
+        return Ok(());
+    }
+    let mut id = [0u8; 2];
+    match timeout(STREAM_HEADER_TIMEOUT, recv.read_exact(&mut id)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            kvlog::warn!("malformed open header", client = %client, error = %err);
             reject(send, recv, RESET_PROTOCOL);
             return Ok(());
         }
-    };
+        Err(_) => {
+            kvlog::warn!("open header timed out", client = %client);
+            reject(send, recv, RESET_PROTOCOL);
+            return Ok(());
+        }
+    }
 
     // Authorization is deliberately read only after the complete request is available. A peer
     // cannot pre-open an idle stream and retain permissions across a reload.
@@ -752,13 +821,7 @@ async fn stream(
         reject(send, recv, RESET_FORBIDDEN);
         return Ok(());
     };
-    if let Some(id) = forward_id {
-        open(&snapshot, &access, client, &path, id, send, recv).await
-    } else {
-        send.write_chunk(access.catalog().clone()).await.anyerr()?;
-        send.finish().anyerr()?;
-        Ok(())
-    }
+    open(&snapshot, &access, client, &path, u16::from_be_bytes(id), send, recv).await
 }
 
 async fn open(
@@ -833,12 +896,16 @@ async fn open(
     Ok(())
 }
 
-fn watch_path(connection: &Connection, client: EndpointId) -> PathWatch {
+/// Reports the path a connection selects, named by the endpoint the transport actually uses.
+///
+/// This is the one place where the ephemeral ID is the useful one: it identifies the connection
+/// in packet captures and in iroh's own logs, which know nothing of pairing keys.
+fn watch_path(connection: &Connection, transport: EndpointId) -> PathWatch {
     watch_connection_path(connection, move |kind, path| match kind {
-        PathKind::P2p => kvlog::info!("P2P connection active", client = %client, path = %path),
-        PathKind::Relay => kvlog::info!("relay proxy active", client = %client, path = %path),
+        PathKind::P2p => kvlog::info!("P2P connection active", transport = %transport, path = %path),
+        PathKind::Relay => kvlog::info!("relay proxy active", transport = %transport, path = %path),
         PathKind::Custom | PathKind::Unknown => {
-            kvlog::info!("custom transport active", client = %client, path = %path)
+            kvlog::info!("custom transport active", transport = %transport, path = %path)
         }
     })
 }
@@ -851,15 +918,20 @@ fn reject(mut send: SendStream, mut recv: RecvStream, code: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use am_proto::decode_forwards;
+    use am_proto::{MAX_CATALOG_SIZE, decode_forwards, sign_auth_frame};
+    use iroh::endpoint::{ConnectionError, ReadError, ReadToEndError};
 
     fn forward(target: &str, info: &str) -> config::Forward {
         config::Forward { target: target.parse().unwrap(), info: info.to_string() }
     }
 
     fn server(clients: Vec<config::Client>) -> Server {
+        keyed_server(SecretKey::generate(), clients)
+    }
+
+    fn keyed_server(key: SecretKey, clients: Vec<config::Client>) -> Server {
         Server::new(config::Config {
-            key: SecretKey::generate(),
+            key,
             forwards: BTreeMap::from([
                 ("admin-http".to_string(), forward("127.0.0.1:8080", "Admin")),
                 ("ssh".to_string(), forward("127.0.0.1:8081", "")),
@@ -870,10 +942,115 @@ mod tests {
         .unwrap()
     }
 
+    /// A bound server endpoint that hands each accepted connection to a [`Handler`].
+    ///
+    /// Every peer it dials from binds a freshly generated transport key, so no test here can
+    /// pass by mistaking a transport endpoint ID for a pairing key.
+    struct Harness {
+        server: Arc<Server>,
+        endpoint: Endpoint,
+    }
+
+    /// One dialling client: its endpoint, its connection, and the handler serving it.
+    struct Peer {
+        endpoint: Endpoint,
+        connection: Connection,
+        serving: tokio::task::JoinHandle<std::result::Result<(), AcceptError>>,
+    }
+
+    impl Harness {
+        async fn new(key: SecretKey, server: Server) -> Harness {
+            let endpoint = Endpoint::builder(presets::N0DisableRelay)
+                .clear_address_lookup()
+                .secret_key(key)
+                .alpns(vec![ALPN.to_vec()])
+                .transport_config(transport_config(1))
+                .bind()
+                .await
+                .unwrap();
+            Harness { server: Arc::new(server), endpoint }
+        }
+
+        async fn serving(clients: Vec<config::Client>) -> Harness {
+            let key = SecretKey::generate();
+            Harness::new(key.clone(), keyed_server(key, clients)).await
+        }
+
+        /// Connects a peer and starts serving it, without authenticating.
+        async fn dial(&self) -> Peer {
+            let endpoint = Endpoint::builder(presets::N0DisableRelay)
+                .clear_address_lookup()
+                .transport_config(transport_config(0))
+                .bind()
+                .await
+                .unwrap();
+            let accepting = async { self.endpoint.accept().await.unwrap().await.unwrap() };
+            let (connection, from_peer) = tokio::join!(endpoint.connect(self.endpoint.addr(), ALPN), accepting);
+            let server = self.server.clone();
+            let serving = tokio::spawn(async move { Handler(server).accept(from_peer).await });
+            Peer { endpoint, connection: connection.unwrap(), serving }
+        }
+
+        /// Connects a peer and authenticates it, returning the catalog it was granted.
+        async fn join(&self, pairing: &SecretKey) -> (Peer, Vec<AdvertisedForward>) {
+            let peer = self.dial().await;
+            let catalog = peer.authenticate(pairing).await.expect("authentication was refused");
+            (peer, decode_forwards(&catalog).unwrap())
+        }
+
+        async fn close(self) {
+            self.endpoint.close().await;
+        }
+    }
+
+    impl Peer {
+        /// Runs the client half of the v1 authentication exchange.
+        async fn authenticate(&self, pairing: &SecretKey) -> Result<Vec<u8>> {
+            let frame =
+                sign_auth_frame(&self.connection, pairing, self.connection.remote_id(), self.endpoint.id()).anyerr()?;
+            self.first_stream(&frame).await
+        }
+
+        /// Sends arbitrary bytes as the first stream, for the frames a real client never sends.
+        async fn first_stream(&self, frame: &[u8]) -> Result<Vec<u8>> {
+            let (mut send, mut recv) = self.connection.open_bi().await.anyerr()?;
+            send.write_all(frame).await.anyerr()?;
+            send.finish().anyerr()?;
+            recv.read_to_end(MAX_CATALOG_SIZE).await.anyerr()
+        }
+
+        /// Opens a forward and returns the reset code the server refused it with, if it did.
+        async fn open(&self, id: u16) -> Option<u32> {
+            let (mut send, mut recv) = self.connection.open_bi().await.ok()?;
+            let mut header = [STREAM_OPEN, 0, 0];
+            header[1..].copy_from_slice(&id.to_be_bytes());
+            send.write_all(&header).await.ok()?;
+            let err = recv.read_to_end(MAX_CATALOG_SIZE).await.err()?;
+            let ReadToEndError::Read(ReadError::Reset(code)) = err else {
+                return None;
+            };
+            u32::try_from(code.into_inner()).ok()
+        }
+
+        /// The application code the server closed this connection with, once it has.
+        async fn closed_with(&self) -> u32 {
+            let ConnectionError::ApplicationClosed(close) = self.connection.closed().await else {
+                panic!("the connection did not end in an application close");
+            };
+            u32::try_from(close.error_code.into_inner()).expect("close codes fit in a u32")
+        }
+
+        async fn close(self) {
+            self.connection.close(VarInt::from_u32(0), b"test complete");
+            self.serving.await.unwrap().unwrap();
+            self.endpoint.close().await;
+        }
+    }
+
     fn client(allow: Option<Vec<&str>>) -> (EndpointId, config::Client) {
-        let id = SecretKey::generate().public();
+        let pairing_key = SecretKey::generate().public();
         let allow = allow.map(|allow| allow.into_iter().map(str::to_string).collect());
-        (id, config::Client { name: "alice".to_string(), id, allow })
+        (pairing_key, config::Client { name: "alice".to_string(), pairing_key, allow })
     }
 
     fn catalog(access: &Client) -> Vec<AdvertisedForward> {
@@ -936,9 +1113,9 @@ mod tests {
         snapshot.advertised.iter().find(|forward| forward.name == name).map(|forward| forward.id)
     }
 
-    fn client_section(name: &str, key: EndpointId, allow: Option<&str>) -> String {
+    fn client_section(name: &str, token: EndpointId, allow: Option<&str>) -> String {
         let allow = allow.map(|allow| format!("allow = [{allow}]\n")).unwrap_or_default();
-        format!("[client.{name}]\nkey = \"{key}\"\n{allow}")
+        format!("[client.{name}]\ntoken = \"{token}\"\n{allow}")
     }
 
     #[test]
@@ -1217,32 +1394,11 @@ mod tests {
             let forward = format!("[forward.web]\ntarget = \"{}\"\n", backend.local_addr().unwrap());
             let alice = SecretKey::generate();
             let file = ConfigFile::new(&format!("{forward}{}", client_section("alice", alice.public(), None)));
-            let server = Arc::new(file.serve());
+            let harness = Harness::new(file.key.clone(), file.serve()).await;
+            let server = harness.server.clone();
+            let (peer, _) = harness.join(&alice).await;
 
-            let endpoint = Endpoint::builder(presets::N0DisableRelay)
-                .clear_address_lookup()
-                .secret_key(file.key.clone())
-                .alpns(vec![ALPN.to_vec()])
-                .transport_config(transport_config(STREAMS_PER_CONNECTION))
-                .bind()
-                .await
-                .unwrap();
-            let peer = Endpoint::builder(presets::N0DisableRelay)
-                .clear_address_lookup()
-                .secret_key(alice)
-                .transport_config(transport_config(0))
-                .bind()
-                .await
-                .unwrap();
-            let accepting = async { endpoint.accept().await.unwrap().await.unwrap() };
-            let (from_peer, from_server) = tokio::join!(peer.connect(endpoint.addr(), ALPN), accepting);
-            let from_peer = from_peer.unwrap();
-            let serving = tokio::spawn({
-                let server = server.clone();
-                async move { Handler(server).accept(from_server).await }
-            });
-
-            let (mut send, mut recv) = from_peer.open_bi().await.unwrap();
+            let (mut send, mut recv) = peer.connection.open_bi().await.unwrap();
             send.write_all(&[STREAM_OPEN]).await.unwrap();
             for _ in 0..100 {
                 if server.stream_slots.available_permits() == STREAM_LIMIT - 1 {
@@ -1267,10 +1423,8 @@ mod tests {
                 "a stream opened before the reload reached the backend after its client was revoked"
             );
 
-            from_peer.close(VarInt::from_u32(0), b"test complete");
-            serving.await.unwrap().unwrap();
             peer.close().await;
-            endpoint.close().await;
+            harness.close().await;
         })
         .await
         .expect("pre-opened stream scenario timed out");
@@ -1316,90 +1470,287 @@ mod tests {
         assert_eq!(server.snapshot().forward(ssh).map(|forward| forward.target), "192.168.0.2:22".parse().ok());
     }
 
-    /// [`Admission`] runs during `incoming.await`, so a rejected client never reaches `accept`.
-    /// The identity check inside `accept` covers only the reload that lands between the two,
-    /// which is why it closes the connection rather than assuming it cannot happen.
+    /// The catalog is the reply to a proof, so it must name exactly the forwards that pairing
+    /// key may open, and opening one of them has to work on the very same connection.
     #[tokio::test]
-    async fn admission_rejects_before_the_connection_is_handed_over() {
-        let listed = SecretKey::generate();
-        let server =
-            Arc::new(server(vec![config::Client { name: "alice".to_string(), id: listed.public(), allow: None }]));
-        let endpoint = Endpoint::builder(presets::N0DisableRelay)
-            .clear_address_lookup()
-            .alpns(vec![ALPN.to_vec()])
-            .hooks(Admission { server: server.clone() })
-            .bind()
-            .await
+    async fn authentication_returns_the_authorised_catalog_and_unlocks_forwarding() {
+        timeout(ONLINE_TIMEOUT, async {
+            let alice = SecretKey::generate();
+            let harness = Harness::serving(vec![config::Client {
+                name: "alice".to_string(),
+                pairing_key: alice.public(),
+                allow: Some(vec!["ssh".to_string()]),
+            }])
+            .await;
+
+            let (peer, catalog) = harness.join(&alice).await;
+            assert_eq!(catalog, vec![AdvertisedForward { id: 1, name: "ssh".into(), info: String::new() }]);
+            assert_ne!(peer.endpoint.id(), alice.public(), "the transport key was the pairing key");
+
+            // `admin-http` is configured but not allowed, so it is refused rather than dialled.
+            assert_eq!(peer.open(0).await, Some(RESET_FORBIDDEN));
+            // A second authentication frame is an ordinary stream kind now, and an unknown one.
+            let frame = sign_auth_frame(&peer.connection, &alice, peer.connection.remote_id(), peer.endpoint.id())
+                .unwrap()
+                .to_vec();
+            let (mut send, mut recv) = peer.connection.open_bi().await.unwrap();
+            send.write_all(&frame).await.unwrap();
+            send.finish().unwrap();
+            assert!(recv.read_to_end(MAX_CATALOG_SIZE).await.is_err(), "a second authentication was answered");
+
+            peer.close().await;
+            harness.close().await;
+        })
+        .await
+        .expect("authenticated catalog scenario timed out");
+    }
+
+    /// An unconfigured pairing key and a forged proof have to be indistinguishable on the wire,
+    /// or the close code becomes an oracle for which tokens a server knows.
+    #[tokio::test]
+    async fn an_unknown_token_and_an_invalid_proof_are_refused_alike() {
+        timeout(ONLINE_TIMEOUT, async {
+            let alice = SecretKey::generate();
+            let harness = Harness::serving(vec![config::Client {
+                name: "alice".to_string(),
+                pairing_key: alice.public(),
+                allow: None,
+            }])
+            .await;
+
+            let stranger = harness.dial().await;
+            assert!(stranger.authenticate(&SecretKey::generate()).await.is_err(), "an unknown token was served");
+            assert_eq!(stranger.closed_with().await, CLOSE_UNAUTHORISED);
+
+            // Alice's real token with a signature over somebody else's binding: the key is
+            // configured, so only the proof is wrong.
+            let forger = harness.dial().await;
+            let mut frame = sign_auth_frame(
+                &forger.connection,
+                &alice,
+                forger.connection.remote_id(),
+                SecretKey::generate().public(),
+            )
             .unwrap();
+            frame[1..33].copy_from_slice(alice.public().as_bytes());
+            assert!(forger.first_stream(&frame).await.is_err(), "a forged proof was served");
+            assert_eq!(forger.closed_with().await, CLOSE_UNAUTHORISED);
 
-        let accepting = tokio::spawn({
-            let endpoint = endpoint.clone();
-            async move { endpoint.accept().await.unwrap().await.map(|_| ()) }
-        });
+            stranger.serving.await.unwrap().unwrap();
+            forger.serving.await.unwrap().unwrap();
+            harness.close().await;
+        })
+        .await
+        .expect("refusal scenario timed out");
+    }
 
-        let stranger = Endpoint::builder(presets::N0DisableRelay).clear_address_lookup().bind().await.unwrap();
-        let refused = stranger.connect(endpoint.addr(), ALPN).await.unwrap();
+    /// A configuration with no clients is valid and serves nobody.
+    #[tokio::test]
+    async fn a_server_with_no_clients_refuses_every_connection() {
+        timeout(ONLINE_TIMEOUT, async {
+            let harness = Harness::serving(Vec::new()).await;
+            let peer = harness.dial().await;
 
-        assert!(accepting.await.unwrap().is_err(), "`accept` was handed a rejected connection");
+            assert!(peer.authenticate(&SecretKey::generate()).await.is_err(), "an unconfigured server served a peer");
+            assert_eq!(peer.closed_with().await, CLOSE_UNAUTHORISED);
 
-        // The close races the handshake, so the client learns about it from its first query
-        // rather than from `connect`. This is the signal `am-client` reports to the user.
-        let query = async {
-            let (mut send, mut recv) = refused.open_bi().await.anyerr()?;
-            send.write_all(&[STREAM_QUERY]).await.anyerr()?;
-            send.finish().anyerr()?;
-            recv.read_to_end(2).await.anyerr()
-        };
-        let query: Result<Vec<u8>> = timeout(ONLINE_TIMEOUT, query).await.unwrap();
-        assert!(query.is_err(), "an unlisted client got a query reply");
-        let Some(iroh::endpoint::ConnectionError::ApplicationClosed(close)) = refused.close_reason() else {
-            panic!("an unlisted client was not closed out");
-        };
-        assert_eq!(close.error_code.into_inner(), u64::from(CLOSE_UNAUTHORISED));
+            peer.serving.await.unwrap().unwrap();
+            harness.close().await;
+        })
+        .await
+        .expect("empty configuration scenario timed out");
+    }
 
-        stranger.close().await;
-        endpoint.close().await;
+    /// Every way of getting the first stream wrong closes the whole connection, not just that
+    /// stream. A peer that could keep trying would turn the proof into a guessing game.
+    #[tokio::test]
+    async fn a_malformed_first_stream_closes_the_connection() {
+        timeout(ONLINE_TIMEOUT, async {
+            let alice = SecretKey::generate();
+            let harness = Harness::serving(vec![config::Client {
+                name: "alice".to_string(),
+                pairing_key: alice.public(),
+                allow: None,
+            }])
+            .await;
+
+            let valid = |peer: &Peer| {
+                sign_auth_frame(&peer.connection, &alice, peer.connection.remote_id(), peer.endpoint.id()).unwrap()
+            };
+            for (name, corrupt) in [
+                ("truncated", Box::new(|frame: Vec<u8>| frame[..AUTH_FRAME_LEN - 1].to_vec()) as Box<dyn Fn(_) -> _>),
+                ("oversized", Box::new(|frame: Vec<u8>| [frame, vec![0]].concat())),
+                ("empty", Box::new(|_| Vec::new())),
+                ("wrong kind", Box::new(|frame: Vec<u8>| [vec![STREAM_OPEN], frame[1..].to_vec()].concat())),
+            ] {
+                let peer = harness.dial().await;
+                let frame = corrupt(valid(&peer).to_vec());
+                assert!(peer.first_stream(&frame).await.is_err(), "a {name} frame was served");
+                assert_eq!(peer.closed_with().await, CLOSE_PROTOCOL, "a {name} frame closed with the wrong code");
+
+                // The connection is gone, so a peer cannot follow a bad frame with a good one.
+                assert!(peer.authenticate(&alice).await.is_err(), "a second stream ran after a {name} frame");
+                peer.serving.await.unwrap().unwrap();
+            }
+
+            harness.close().await;
+        })
+        .await
+        .expect("malformed authentication scenario timed out");
+    }
+
+    /// A peer that connects and says nothing must not hold its slot indefinitely.
+    #[tokio::test]
+    async fn authentication_times_out() {
+        timeout(AUTH_TIMEOUT + ONLINE_TIMEOUT, async {
+            let harness = Harness::serving(Vec::new()).await;
+            let peer = harness.dial().await;
+
+            assert_eq!(peer.closed_with().await, CLOSE_PROTOCOL);
+            assert_eq!(
+                harness.server.connection_slots.available_permits(),
+                CONNECTION_LIMIT,
+                "a silent peer kept its connection slot"
+            );
+
+            peer.serving.await.unwrap().unwrap();
+            harness.close().await;
+        })
+        .await
+        .expect("authentication timeout scenario timed out");
+    }
+
+    /// The transport budget is what stops an unauthenticated peer opening anything at all, so
+    /// the grant has to be exactly one before a proof and the full budget after it.
+    #[tokio::test]
+    async fn one_stream_is_granted_before_authentication_and_the_budget_after() {
+        timeout(ONLINE_TIMEOUT, async {
+            let alice = SecretKey::generate();
+            let harness = Harness::serving(vec![config::Client {
+                name: "alice".to_string(),
+                pairing_key: alice.public(),
+                allow: None,
+            }])
+            .await;
+            let peer = harness.dial().await;
+
+            // The authentication stream is itself the one stream on offer, so holding it open
+            // is what proves there is no second one to be had before the proof lands.
+            let (mut send, mut recv) = peer.connection.open_bi().await.unwrap();
+            assert!(
+                timeout(Duration::from_millis(500), peer.connection.open_bi()).await.is_err(),
+                "an unauthenticated peer was granted a second stream"
+            );
+
+            let frame =
+                sign_auth_frame(&peer.connection, &alice, peer.connection.remote_id(), peer.endpoint.id()).unwrap();
+            send.write_all(&frame).await.unwrap();
+            send.finish().unwrap();
+            decode_forwards(&recv.read_to_end(MAX_CATALOG_SIZE).await.unwrap()).expect("no catalog was returned");
+
+            let mut opened = Vec::new();
+            for _ in 0..STREAMS_PER_CONNECTION - 1 {
+                let opening = timeout(ONLINE_TIMEOUT, peer.connection.open_bi());
+                opened.push(opening.await.expect("the stream budget was not raised").unwrap());
+            }
+            assert_eq!(opened.len(), STREAMS_PER_CONNECTION as usize - 1);
+
+            drop(opened);
+            peer.close().await;
+            harness.close().await;
+        })
+        .await
+        .expect("stream budget scenario timed out");
+    }
+
+    /// Two processes sharing an identity directory bind different transport keys but hold one
+    /// pairing key, which is the whole point of separating them. They must land in one budget.
+    #[tokio::test]
+    async fn two_transports_sharing_a_pairing_key_share_one_budget() {
+        timeout(ONLINE_TIMEOUT, async {
+            let alice = SecretKey::generate();
+            let harness = Harness::serving(vec![config::Client {
+                name: "alice".to_string(),
+                pairing_key: alice.public(),
+                allow: None,
+            }])
+            .await;
+
+            let (first, _) = harness.join(&alice).await;
+            let (second, _) = harness.join(&alice).await;
+            assert_ne!(first.endpoint.id(), second.endpoint.id(), "the two peers shared a transport key");
+
+            let slots = harness.server.access(alice.public()).unwrap().slots.clone();
+            let mut held = Vec::new();
+            for _ in 0..CLIENT_CONNECTION_LIMIT - 2 {
+                held.push(slots.take(Slot::Connection).expect("within the client's own limit"));
+            }
+            assert!(
+                slots.take(Slot::Connection).is_err(),
+                "the two connections were not both charged to one pairing key"
+            );
+
+            drop(held);
+            first.close().await;
+            second.close().await;
+            harness.close().await;
+        })
+        .await
+        .expect("shared budget scenario timed out");
     }
 
     #[tokio::test]
     async fn handler_shutdown_stops_established_stream_acceptors_before_draining() {
         timeout(ONLINE_TIMEOUT, async {
-            let peer = Endpoint::builder(presets::N0DisableRelay).clear_address_lookup().bind().await.unwrap();
-            let server =
-                Arc::new(server(vec![config::Client { name: "peer".to_string(), id: peer.id(), allow: None }]));
-            let endpoint = Endpoint::builder(presets::N0DisableRelay)
-                .clear_address_lookup()
-                .alpns(vec![ALPN.to_vec()])
-                .bind()
-                .await
-                .unwrap();
-            let accepting = async { endpoint.accept().await.unwrap().await.unwrap() };
-            let (from_peer, from_server) = tokio::join!(peer.connect(endpoint.addr(), ALPN), accepting);
-            let from_peer = from_peer.unwrap();
+            let alice = SecretKey::generate();
+            let harness = Harness::serving(vec![config::Client {
+                name: "alice".to_string(),
+                pairing_key: alice.public(),
+                allow: None,
+            }])
+            .await;
+            let server = harness.server.clone();
 
-            let handler = Handler(server.clone());
-            let serving = tokio::spawn(async move { handler.accept(from_server).await.unwrap() });
-            for _ in 0..100 {
-                if server.stream_acceptors.len() == 1 {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+            // Authenticating first is what puts the handler in its forwarding loop, which is
+            // the state this test is about.
+            let (peer, _) = harness.join(&alice).await;
             assert_eq!(server.stream_acceptors.len(), 1, "the connection never began accepting streams");
 
             Handler(server.clone()).shutdown().await;
-            serving.await.unwrap();
+            peer.serving.await.unwrap().unwrap();
             assert!(server.stream_acceptors.is_closed());
             assert_eq!(server.stream_acceptors.len(), 0);
             assert!(server.forwards_running.is_closed());
             assert_eq!(server.forwards_running.len(), 0);
 
-            drop(from_peer);
-            peer.close().await;
-            endpoint.close().await;
+            peer.endpoint.close().await;
+            harness.close().await;
         })
         .await
         .expect("handler shutdown scenario timed out");
+    }
+
+    /// Shutdown must not have to wait out [`AUTH_TIMEOUT`] for peers that are mid-proof.
+    #[tokio::test]
+    async fn handler_shutdown_interrupts_a_pending_authentication() {
+        timeout(ONLINE_TIMEOUT, async {
+            let harness = Harness::serving(Vec::new()).await;
+            let peer = harness.dial().await;
+            for _ in 0..100 {
+                if harness.server.stream_acceptors.len() == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+
+            Handler(harness.server.clone()).shutdown().await;
+            peer.serving.await.unwrap().unwrap();
+
+            peer.endpoint.close().await;
+            harness.close().await;
+        })
+        .await
+        .expect("shutdown during authentication timed out");
     }
 
     #[tokio::test]

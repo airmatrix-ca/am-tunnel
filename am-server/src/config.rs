@@ -8,9 +8,13 @@
 //! info = "System controller"
 //!
 //! [client.alice]
-//! key = "<client public key>"
+//! token = "<client pairing token>"
 //! allow = ["admin-http"]
 //! ```
+//!
+//! The top-level `key` is the server's own secret key. A client is identified by its pairing
+//! token, which is the public half of the key it signs connection proofs with, and which has
+//! nothing to do with the ephemeral endpoint key its transport happens to use.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -42,8 +46,8 @@ pub struct Config {
 pub struct Client {
     /// The name of its `[client.<name>]` section.
     pub name: String,
-    /// The public key it connects with.
-    pub id: EndpointId,
+    /// The public half of the pairing key it signs connection proofs with.
+    pub pairing_key: EndpointId,
     /// The forward names it may ask for. [`None`] means every configured forward.
     pub allow: Option<Vec<String>>,
 }
@@ -157,6 +161,9 @@ impl<'de> FromToml<'de> for Config {
         // An `allow` naming a missing forward is safe but pointless, and it is almost
         // always a typo for one that exists. The runtime refuses it either way.
         let mut warnings = Vec::new();
+        if clients.clients.is_empty() {
+            warnings.push(" no [client] sections are configured, so every connection will be denied".to_string());
+        }
         for (client, forward, span) in clients.allowed {
             if forwards.0.contains_key(&forward) {
                 continue;
@@ -263,14 +270,14 @@ impl<'de> FromToml<'de> for Clients {
             return Err(ctx.report_expected_but_found(&"a table of clients", item));
         };
         let mut parsed = Clients { clients: Vec::with_capacity(table.len()), allowed: Vec::new() };
-        let mut ids = HashSet::with_capacity(table.len());
+        let mut tokens = HashSet::with_capacity(table.len());
         let mut failed = false;
         for (key, value) in table.entries() {
             let Ok((client, allowed)) = Client::parse(ctx, key.name, value) else {
                 failed = true;
                 continue;
             };
-            if !ids.insert(client.id) {
+            if !tokens.insert(client.pairing_key) {
                 ctx.report_error_at("this client public key is configured more than once", key.span);
                 failed = true;
                 continue;
@@ -294,10 +301,10 @@ impl Client {
         item: &Item<'de>,
     ) -> Result<(Client, Vec<Spanned<String>>), Failed> {
         let mut table = item.table_helper(ctx)?;
-        let id = table.required_mapped("key", endpoint_id);
+        let pairing_key = table.required_mapped("token", endpoint_id);
         let allow = table.optional::<Vec<Spanned<String>>>("allow");
         let empty = table.require_empty();
-        let id = id?;
+        let pairing_key = pairing_key?;
         empty?;
         if allow.as_ref().is_some_and(|allow| {
             allow.iter().any(|forward| {
@@ -313,7 +320,7 @@ impl Client {
         let allowed = allow.clone().unwrap_or_default();
         let client = Client {
             name: name.to_string(),
-            id,
+            pairing_key,
             allow: allow.map(|allow| allow.into_iter().map(Spanned::take).collect()),
         };
         Ok((client, allowed))
@@ -361,14 +368,59 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicate_client_ids() {
+    fn rejects_duplicate_client_tokens() {
         let client = SecretKey::generate().public();
         let source = format!(
-            "key = \"{}\"\n[forward.web]\ntarget = \"127.0.0.1:8080\"\n[client.alice]\nkey = \"{client}\"\n[client.bob]\nkey = \"{client}\"\n",
+            "key = \"{}\"\n[forward.web]\ntarget = \"127.0.0.1:8080\"\n[client.alice]\ntoken = \"{client}\"\n[client.bob]\ntoken = \"{client}\"\n",
             key()
         );
         let error = parse(&source, Path::new("test.toml")).unwrap_err();
         assert!(error.to_string().contains("client public key is configured more than once"));
+    }
+
+    /// A client is named by its pairing token. The old spelling shared the `key` name with the
+    /// server's own secret, which is exactly the confusion the rename exists to remove, so it
+    /// has to be rejected rather than quietly accepted as an alias.
+    #[test]
+    fn requires_a_client_token_and_rejects_the_old_key_spelling() {
+        let client = SecretKey::generate().public();
+        let source = format!(
+            "key = \"{}\"\n[forward.web]\ntarget = \"127.0.0.1:8080\"\n[client.alice]\nkey = \"{client}\"\n",
+            key()
+        );
+        let error = parse(&source, Path::new("test.toml")).unwrap_err().to_string();
+        assert!(error.contains("unexpected key at `client.alice.key`"), "{error}");
+        assert!(error.contains("token"), "{error}");
+
+        let source = format!("key = \"{}\"\n[forward.web]\ntarget = \"127.0.0.1:8080\"\n[client.alice]\n", key());
+        let error = parse(&source, Path::new("test.toml")).unwrap_err().to_string();
+        assert!(error.contains("token"), "{error}");
+
+        let source = format!(
+            "key = \"{}\"\n[forward.web]\ntarget = \"127.0.0.1:8080\"\n[client.alice]\ntoken = \"{client}\"\n",
+            key()
+        );
+        let config = parse(&source, Path::new("test.toml")).unwrap();
+        assert_eq!(config.clients[0].pairing_key, client);
+        assert_eq!(config.clients[0].name, "alice");
+    }
+
+    /// A server with no clients is a valid configuration that serves nobody. That is easy to
+    /// reach by deleting a section, and silence would make it look like a connection problem.
+    #[test]
+    fn warns_when_no_client_can_connect() {
+        let source = format!("key = \"{}\"\n[forward.web]\ntarget = \"127.0.0.1:8080\"\n", key());
+        let config = parse(&source, Path::new("test.toml")).unwrap();
+        assert_eq!(config.warnings.len(), 1, "{:?}", config.warnings);
+        assert!(config.warnings[0].contains("every connection will be denied"), "{:?}", config.warnings);
+
+        let source = format!(
+            "key = \"{}\"\n[forward.web]\ntarget = \"127.0.0.1:8080\"\n[client.alice]\ntoken = \"{}\"\n",
+            key(),
+            SecretKey::generate().public()
+        );
+        let config = parse(&source, Path::new("test.toml")).unwrap();
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
     }
 
     /// An `allow` entry naming a missing forward is almost always a typo. It stays
@@ -377,7 +429,7 @@ mod tests {
     fn warns_about_an_allow_entry_with_no_forward() {
         let client = SecretKey::generate().public();
         let source = format!(
-            "key = \"{}\"\n[forward.web]\ntarget = \"127.0.0.1:8080\"\n[client.alice]\nkey = \"{client}\"\nallow = [\"web\", \"missing\"]\n",
+            "key = \"{}\"\n[forward.web]\ntarget = \"127.0.0.1:8080\"\n[client.alice]\ntoken = \"{client}\"\nallow = [\"web\", \"missing\"]\n",
             key()
         );
         let config = parse(&source, Path::new("test.toml")).unwrap();
@@ -393,7 +445,7 @@ mod tests {
     fn a_matching_allow_entry_is_silent() {
         let client = SecretKey::generate().public();
         let source = format!(
-            "key = \"{}\"\n[forward.web]\ntarget = \"127.0.0.1:8080\"\n[client.alice]\nkey = \"{client}\"\nallow = [\"web\"]\n",
+            "key = \"{}\"\n[forward.web]\ntarget = \"127.0.0.1:8080\"\n[client.alice]\ntoken = \"{client}\"\nallow = [\"web\"]\n",
             key()
         );
         let config = parse(&source, Path::new("test.toml")).unwrap();

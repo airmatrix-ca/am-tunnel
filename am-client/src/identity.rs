@@ -1,4 +1,8 @@
-//! Persistent client identities, scoped to the server they connect to.
+//! Persistent client pairing keys, scoped to the server they authenticate to.
+//!
+//! A pairing key is an application credential. It signs the proof a client sends on the first
+//! stream of every connection and never becomes the transport's endpoint key, which is generated
+//! afresh for each bound endpoint.
 
 use std::{
     env, fs,
@@ -12,7 +16,7 @@ use n0_error::{Result, StdResultExt, bail_any};
 
 const IDENTITY_DIR_ENV: &str = "AM_CLIENT_IDENTITY_DIR";
 
-/// A directory containing one private client identity per server endpoint ID.
+/// A directory containing one private pairing key per server endpoint ID.
 #[derive(Debug, Clone)]
 pub struct IdentityStore {
     root: PathBuf,
@@ -26,7 +30,7 @@ impl IdentityStore {
             None => default_root()?,
         };
         if root.as_os_str().is_empty() {
-            bail_any!("the client identity directory cannot be empty");
+            bail_any!("the pairing key directory cannot be empty");
         }
         Ok(Self { root })
     }
@@ -36,7 +40,7 @@ impl IdentityStore {
         Self { root }
     }
 
-    /// Loads this server's client identity, creating it on first use.
+    /// Loads this server's pairing key, creating it on first use.
     pub fn get(&self, server: EndpointId) -> Result<SecretKey> {
         self.ensure_root()?;
         let path = self.path(server);
@@ -48,13 +52,13 @@ impl IdentityStore {
 
         // Write the key completely before publishing its final filename. `hard_link` creates
         // the destination without replacing it, so concurrent first joins agree on whichever
-        // identity wins the race.
+        // pairing key wins the race.
         let key = SecretKey::generate();
         let temporary = self.root.join(format!(".{}.{}.{}.tmp", server, key.public(), std::process::id()));
         let write_result = write_new(&temporary, &key).and_then(|()| match fs::hard_link(&temporary, &path) {
             Ok(()) => Ok(Some(key.clone())),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(None),
-            Err(err) => Err(err).with_std_context(|_| format!("saving identity for server {server}")),
+            Err(err) => Err(err).with_std_context(|_| format!("saving pairing key for server {server}")),
         });
         let _ = fs::remove_file(&temporary);
 
@@ -62,39 +66,41 @@ impl IdentityStore {
             Some(key) => Ok(key),
             None => match load(&path) {
                 Ok(key) => Ok(key),
-                Err(LoadError::Missing) => bail_any!("identity for server {server} disappeared while creating it"),
+                Err(LoadError::Missing) => {
+                    bail_any!("the pairing key for server {server} disappeared while creating it")
+                }
                 Err(LoadError::Invalid(err)) => Err(err),
             },
         }
     }
 
-    /// Lists each stored server ID and the public client ID used for it.
+    /// Lists each stored server ID and the public pairing token used for it.
     pub fn list(&self) -> Result<Vec<(EndpointId, EndpointId)>> {
         self.ensure_root()?;
         let entries = fs::read_dir(&self.root)
-            .with_std_context(|_| format!("reading client identities from {}", self.root.display()))?;
-        let mut identities = Vec::new();
+            .with_std_context(|_| format!("reading pairing keys from {}", self.root.display()))?;
+        let mut pairings = Vec::new();
         for entry in entries {
             let entry = entry.with_std_context(|_| format!("reading entries in {}", self.root.display()))?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
-                bail_any!("{} contains an identity with a non-UTF-8 filename", self.root.display());
+                bail_any!("{} contains a pairing key with a non-UTF-8 filename", self.root.display());
             };
-            if name.starts_with('.') || !entry.file_type().std_context("reading identity file type")?.is_file() {
+            if name.starts_with('.') || !entry.file_type().std_context("reading pairing key file type")?.is_file() {
                 continue;
             }
             let server = EndpointId::from_str(name).with_std_context(|_| {
-                format!("invalid server public key in identity filename {}", entry.path().display())
+                format!("invalid server public key in pairing key filename {}", entry.path().display())
             })?;
             let key = match load(&entry.path()) {
                 Ok(key) => key,
                 Err(LoadError::Missing) => continue,
                 Err(LoadError::Invalid(err)) => return Err(err),
             };
-            identities.push((server, key.public()));
+            pairings.push((server, key.public()));
         }
-        identities.sort_by_cached_key(|(server, _)| server.to_string());
-        Ok(identities)
+        pairings.sort_by_cached_key(|(server, _)| server.to_string());
+        Ok(pairings)
     }
 
     fn ensure_root(&self) -> Result<()> {
@@ -107,7 +113,7 @@ impl IdentityStore {
         }
         builder
             .create(&self.root)
-            .with_std_context(|_| format!("creating client identity directory {}", self.root.display()))
+            .with_std_context(|_| format!("creating pairing key directory {}", self.root.display()))
     }
 
     fn path(&self, server: EndpointId) -> PathBuf {
@@ -142,14 +148,14 @@ fn load(path: &Path) -> std::result::Result<SecretKey, LoadError> {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(LoadError::Missing),
         Err(err) => {
-            return Err(LoadError::Invalid(n0_error::anyerr!(err, "reading client identity {}", path.display())));
+            return Err(LoadError::Invalid(n0_error::anyerr!(err, "reading pairing key {}", path.display())));
         }
     };
     if let Err(err) = private_file(path) {
         return Err(LoadError::Invalid(err));
     }
     SecretKey::from_str(text.trim())
-        .with_std_context(|_| format!("parsing client identity {}", path.display()))
+        .with_std_context(|_| format!("parsing pairing key {}", path.display()))
         .map_err(LoadError::Invalid)
 }
 
@@ -161,10 +167,10 @@ fn write_new(path: &Path, key: &SecretKey) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path).with_std_context(|_| format!("creating client identity {}", path.display()))?;
+    let mut file = options.open(path).with_std_context(|_| format!("creating pairing key {}", path.display()))?;
     writeln!(file, "{}", data_encoding::HEXLOWER.encode(&key.to_bytes()))
-        .with_std_context(|_| format!("writing client identity {}", path.display()))?;
-    file.sync_all().with_std_context(|_| format!("saving client identity {}", path.display()))
+        .with_std_context(|_| format!("writing pairing key {}", path.display()))?;
+    file.sync_all().with_std_context(|_| format!("saving pairing key {}", path.display()))
 }
 
 #[cfg(unix)]
@@ -172,11 +178,11 @@ fn private_file(path: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
 
     let mode = fs::metadata(path)
-        .with_std_context(|_| format!("reading permissions of client identity {}", path.display()))?
+        .with_std_context(|_| format!("reading permissions of pairing key {}", path.display()))?
         .mode();
     if mode & 0o077 != 0 {
         bail_any!(
-            "client identity {} has mode {:04o}, which lets other accounts access it; chmod 600 it",
+            "pairing key {} has mode {:04o}, which lets other accounts access it; chmod 600 it",
             path.display(),
             mode & 0o7777
         );
@@ -200,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn identity_is_stable_and_scoped_to_the_server() {
+    fn a_pairing_key_is_stable_and_scoped_to_the_server() {
         let store = store();
         let first_server = SecretKey::generate().public();
         let second_server = SecretKey::generate().public();
@@ -216,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_creation_converges_on_one_identity() {
+    fn concurrent_creation_converges_on_one_pairing_key() {
         let store = store();
         let server = SecretKey::generate().public();
         let barrier = Arc::new(Barrier::new(2));
@@ -237,7 +243,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn new_identity_is_private() {
+    fn a_new_pairing_key_is_private() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let store = store();
