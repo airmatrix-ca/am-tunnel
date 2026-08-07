@@ -83,6 +83,7 @@ name = "am-server"
 version = "0.1.0"
 dependencies = [
  "am-proto",
+ "bytes",
  "clap",
  "data-encoding",
  "futures-util",

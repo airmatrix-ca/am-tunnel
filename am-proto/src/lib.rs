@@ -3,14 +3,16 @@
 //! A client holds one iroh connection to a server and opens one bidirectional stream per TCP
 //! connection. Every stream starts with a one byte kind:
 //!
-//! - [`STREAM_QUERY`] asks which ports the client may open. The server replies with those ports
-//!   as big endian `u16` pairs and finishes the stream.
-//! - [`STREAM_OPEN`] is followed by a big endian `u16` port. The server dials the backend mapped
-//!   to that port, after which the stream carries raw TCP bytes in both directions.
+//! - [`STREAM_QUERY`] asks which named forwards the client may open. The server replies with the
+//!   names, descriptions, and compact IDs assigned to them, then finishes the stream.
+//! - [`STREAM_OPEN`] is followed by a big endian `u16` forward ID. The server dials the backend
+//!   mapped to that ID, after which the stream carries raw TCP bytes in both directions.
 //!
 //! A server that will not serve a stream resets it with one of the `RESET_` codes.
 
 use std::{
+    collections::HashSet,
+    fmt,
     io::{self, IoSlice},
     sync::{
         Arc,
@@ -31,6 +33,15 @@ use tokio::{
 
 /// ALPN identifying this protocol.
 pub const ALPN: &[u8] = b"am-tunnel/0";
+
+/// Maximum byte length of a forward's lowercase ASCII name.
+pub const MAX_FORWARD_NAME_LEN: usize = 63;
+
+/// Maximum byte length of one UTF-8 forward description.
+pub const MAX_FORWARD_INFO_LEN: usize = u16::MAX as usize;
+
+/// Maximum encoded size of a catalog returned by [`STREAM_QUERY`].
+pub const MAX_CATALOG_SIZE: usize = STREAM_RECEIVE_WINDOW as usize;
 
 /// Bidirectional streams one connection may have open at once.
 ///
@@ -56,14 +67,14 @@ pub const STREAM_RECEIVE_WINDOW: u32 = 4 * 1024 * 1024;
 /// Maximum amount of stream data retained locally while waiting for acknowledgement.
 pub const SEND_WINDOW: u64 = RECEIVE_WINDOW as u64;
 
-/// Stream kind asking which ports the client may open.
+/// Stream kind asking which named forwards the client may open.
 pub const STREAM_QUERY: u8 = 0;
 
 /// Stream kind opening a forward to one of the server's backends.
 pub const STREAM_OPEN: u8 = 1;
 
-/// Reset code for a port with no forward configured.
-pub const RESET_UNKNOWN_PORT: u32 = 1;
+/// Reset code for an ID with no forward configured.
+pub const RESET_UNKNOWN_FORWARD: u32 = 1;
 
 /// Reset code for a port this client may not open.
 pub const RESET_FORBIDDEN: u32 = 2;
@@ -82,6 +93,41 @@ pub const CLOSE_UNAUTHORISED: u32 = 403;
 
 /// Connection close code for a server already holding as many connections as it will.
 pub const CLOSE_BUSY: u32 = 503;
+
+/// One named forward advertised to a client.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AdvertisedForward {
+    /// Compact identifier used in [`STREAM_OPEN`] headers on this server.
+    pub id: u16,
+    /// User-facing name used in configuration and client mappings.
+    pub name: String,
+    /// Human-readable description, or an empty string when none was configured.
+    pub info: String,
+}
+
+/// A malformed or unencodable forward catalog.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct CatalogError(&'static str);
+
+impl fmt::Display for CatalogError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for CatalogError {}
+
+/// Whether a name is a lowercase ASCII slug suitable for config and CLI use.
+pub fn valid_forward_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_FORWARD_NAME_LEN {
+        return false;
+    }
+    if !bytes.first().is_some_and(u8::is_ascii_alphanumeric) || !bytes.last().is_some_and(u8::is_ascii_alphanumeric) {
+        return false;
+    }
+    bytes.iter().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+}
 
 /// Allocation shared by a run of owned chunks read from TCP and handed directly to QUIC.
 const TCP_READ_SLAB: usize = 1024 * 1024;
@@ -222,8 +268,8 @@ pub fn reset_code(err: &io::Error) -> Option<u32> {
 /// Describes a reset code in one phrase, for logging.
 pub fn reset_reason(code: u32) -> &'static str {
     match code {
-        RESET_UNKNOWN_PORT => "no forward configured for that port",
-        RESET_FORBIDDEN => "this client may not open that port",
+        RESET_UNKNOWN_FORWARD => "no forward configured for that ID",
+        RESET_FORBIDDEN => "this client may not open that forward",
         RESET_UNREACHABLE => "the server could not reach the backend",
         RESET_PROTOCOL => "malformed stream header",
         RESET_BUSY => "the server is at its forwarding limit",
@@ -231,28 +277,80 @@ pub fn reset_reason(code: u32) -> &'static str {
     }
 }
 
-/// Writes ports as the body of a query reply.
-pub async fn write_ports(send: &mut SendStream, ports: &[u16]) -> Result<(), WriteError> {
-    let mut bytes = Vec::with_capacity(ports.len() * 2);
-    for port in ports {
-        bytes.extend_from_slice(&port.to_be_bytes());
+/// Encodes a forward catalog as repeated ID, name length, info length, name, and info fields.
+pub fn encode_forwards(forwards: &[AdvertisedForward]) -> Result<Vec<u8>, CatalogError> {
+    let mut bytes = Vec::new();
+    let mut ids = HashSet::with_capacity(forwards.len());
+    let mut names = HashSet::with_capacity(forwards.len());
+    for forward in forwards {
+        if !ids.insert(forward.id) {
+            return Err(CatalogError("the forward catalog contains a duplicate ID"));
+        }
+        if !names.insert(forward.name.as_str()) {
+            return Err(CatalogError("the forward catalog contains a duplicate name"));
+        }
+        if !valid_forward_name(&forward.name) {
+            return Err(CatalogError("the forward catalog contains an invalid name"));
+        }
+        if forward.info.len() > MAX_FORWARD_INFO_LEN {
+            return Err(CatalogError("a forward description is too long"));
+        }
+        let entry_len = 5usize
+            .checked_add(forward.name.len())
+            .and_then(|len| len.checked_add(forward.info.len()))
+            .ok_or(CatalogError("the forward catalog is too large"))?;
+        if bytes.len().saturating_add(entry_len) > MAX_CATALOG_SIZE {
+            return Err(CatalogError("the forward catalog is too large"));
+        }
+        bytes.extend_from_slice(&forward.id.to_be_bytes());
+        bytes.push(forward.name.len() as u8);
+        bytes.extend_from_slice(&(forward.info.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(forward.name.as_bytes());
+        bytes.extend_from_slice(forward.info.as_bytes());
     }
-    send.write_all(&bytes).await
+    Ok(bytes)
 }
 
-/// Decodes the body of a query reply.
-///
-/// Returns [`None`] when the body has a trailing odd byte.
-pub fn decode_ports(bytes: &[u8]) -> Option<Vec<u16>> {
-    let chunks = bytes.chunks_exact(2);
-    if !chunks.remainder().is_empty() {
-        return None;
+/// Decodes and validates the body of a query reply.
+pub fn decode_forwards(bytes: &[u8]) -> Result<Vec<AdvertisedForward>, CatalogError> {
+    if bytes.len() > MAX_CATALOG_SIZE {
+        return Err(CatalogError("the forward catalog is too large"));
     }
-    let mut ports = Vec::with_capacity(bytes.len() / 2);
-    for chunk in chunks {
-        ports.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+    let mut forwards = Vec::new();
+    let mut ids = HashSet::new();
+    let mut names = HashSet::new();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let Some(header) = bytes.get(offset..offset + 5) else {
+            return Err(CatalogError("the forward catalog has a truncated entry header"));
+        };
+        let id = u16::from_be_bytes([header[0], header[1]]);
+        let name_len = header[2] as usize;
+        let info_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        offset += 5;
+        let Some(end) = offset.checked_add(name_len).and_then(|end| end.checked_add(info_len)) else {
+            return Err(CatalogError("the forward catalog has an invalid entry length"));
+        };
+        let Some(payload) = bytes.get(offset..end) else {
+            return Err(CatalogError("the forward catalog has a truncated entry"));
+        };
+        let name =
+            std::str::from_utf8(&payload[..name_len]).map_err(|_| CatalogError("a forward name is not valid UTF-8"))?;
+        let info = std::str::from_utf8(&payload[name_len..])
+            .map_err(|_| CatalogError("a forward description is not valid UTF-8"))?;
+        if !valid_forward_name(name) {
+            return Err(CatalogError("the forward catalog contains an invalid name"));
+        }
+        if !ids.insert(id) {
+            return Err(CatalogError("the forward catalog contains a duplicate ID"));
+        }
+        if !names.insert(name) {
+            return Err(CatalogError("the forward catalog contains a duplicate name"));
+        }
+        forwards.push(AdvertisedForward { id, name: name.to_string(), info: info.to_string() });
+        offset = end;
     }
-    Some(ports)
+    Ok(forwards)
 }
 
 /// A borrowed batch of owned byte chunks presented as one vectored [`Buf`].
@@ -493,19 +591,48 @@ mod tests {
     }
 
     #[test]
-    fn port_list_round_trips_entire_protocol_range() {
-        let ports: Vec<u16> = (u16::MIN..=u16::MAX).collect();
-        let encoded: Vec<u8> = ports.iter().flat_map(|port| port.to_be_bytes()).collect();
-        assert_eq!(encoded.len(), 131_072);
-        assert_eq!(decode_ports(&encoded), Some(ports));
+    fn forward_catalog_round_trips() {
+        let forwards = vec![
+            AdvertisedForward { id: 7, name: "admin-http".into(), info: "System controller".into() },
+            AdvertisedForward { id: 19, name: "ssh".into(), info: String::new() },
+        ];
+        assert_eq!(decode_forwards(&encode_forwards(&forwards).unwrap()), Ok(forwards));
     }
 
     #[test]
-    fn rejects_odd_port_list_and_describes_busy_reset() {
-        assert_eq!(decode_ports(&[0]), None);
+    fn rejects_malformed_catalogs_and_describes_busy_reset() {
+        assert_eq!(decode_forwards(&[]), Ok(Vec::new()));
+        assert!(decode_forwards(&[0]).is_err());
+        let duplicate = vec![
+            AdvertisedForward { id: 7, name: "first".into(), info: String::new() },
+            AdvertisedForward { id: 7, name: "second".into(), info: String::new() },
+        ];
+        assert!(encode_forwards(&duplicate).is_err());
+
+        let first = encode_forwards(&[AdvertisedForward { id: 7, name: "first".into(), info: String::new() }]).unwrap();
+        let second =
+            encode_forwards(&[AdvertisedForward { id: 7, name: "second".into(), info: String::new() }]).unwrap();
+        assert!(decode_forwards(&[first, second].concat()).is_err());
+        assert!(decode_forwards(&[0, 0, 1, 0, 0, 0xff]).is_err());
+        assert!(decode_forwards(&vec![0; MAX_CATALOG_SIZE + 1]).is_err());
         assert_eq!(reset_reason(RESET_BUSY), "the server is at its forwarding limit");
-        assert_eq!(decode_ports(&[]), Some(Vec::new()));
-        assert_eq!(decode_ports(&[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn accepts_the_largest_individual_description() {
+        let forward =
+            AdvertisedForward { id: u16::MAX, name: "maximum".into(), info: "x".repeat(MAX_FORWARD_INFO_LEN) };
+        assert_eq!(decode_forwards(&encode_forwards(&[forward.clone()]).unwrap()), Ok(vec![forward]));
+    }
+
+    #[test]
+    fn validates_forward_names() {
+        for name in ["a", "admin-http", "http2"] {
+            assert!(valid_forward_name(name), "`{name}` was rejected");
+        }
+        for name in ["", "Admin", "admin_http", "-admin", "admin-", "two words"] {
+            assert!(!valid_forward_name(name), "`{name}` was accepted");
+        }
     }
 
     #[tokio::test]

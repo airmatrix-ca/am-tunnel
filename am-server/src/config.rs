@@ -3,12 +3,13 @@
 //! ```toml
 //! key = "<64 hex characters>"
 //!
-//! [forward]
-//! "9304" = "192.168.0.2:3249"
+//! [forward.admin-http]
+//! target = "192.168.0.2:3249"
+//! info = "System controller"
 //!
 //! [client.alice]
 //! key = "<client public key>"
-//! allow = [9304]
+//! allow = ["admin-http"]
 //! ```
 
 use std::{
@@ -18,6 +19,7 @@ use std::{
     str::FromStr,
 };
 
+use am_proto::{AdvertisedForward, MAX_FORWARD_INFO_LEN, encode_forwards, valid_forward_name};
 use iroh::{EndpointId, SecretKey};
 use n0_error::{AnyError, StdResultExt, bail_any};
 use toml_spanner::{Arena, Context, Error, Failed, FromToml, Item, Span, Spanned, Value};
@@ -27,8 +29,8 @@ use toml_spanner::{Arena, Context, Error, Failed, FromToml, Item, Span, Spanned,
 pub struct Config {
     /// The static identity of this server.
     pub key: SecretKey,
-    /// The port each client may ask for, and the backend it reaches.
-    pub forwards: BTreeMap<u16, SocketAddr>,
+    /// The named forwards clients may ask for.
+    pub forwards: BTreeMap<String, Forward>,
     /// Whether clients not listed in `clients` may connect.
     pub allow_anonymous: bool,
     /// The clients allowed to connect.
@@ -44,8 +46,17 @@ pub struct Client {
     pub name: String,
     /// The public key it connects with.
     pub id: EndpointId,
-    /// The ports it may ask for. [`None`] means every configured port.
-    pub allow: Option<Vec<u16>>,
+    /// The forward names it may ask for. [`None`] means every configured forward.
+    pub allow: Option<Vec<String>>,
+}
+
+/// One backend offered under a public name.
+#[derive(Debug)]
+pub struct Forward {
+    /// Backend address reached through this forward.
+    pub target: SocketAddr,
+    /// Human-readable description, empty when omitted.
+    pub info: String,
 }
 
 /// Reads and parses a configuration file.
@@ -145,17 +156,17 @@ impl<'de> FromToml<'de> for Config {
             ctx.report_error_at("allow_anonymous cannot be combined with client entries", item.span());
             return Err(Failed);
         }
-        // An `allow` naming a port with no forward is safe but pointless, and it is almost
+        // An `allow` naming a missing forward is safe but pointless, and it is almost
         // always a typo for one that exists. The runtime refuses it either way.
         let mut warnings = Vec::new();
-        for (name, port, span) in clients.allowed {
-            if forwards.0.contains_key(&port) {
+        for (client, forward, span) in clients.allowed {
+            if forwards.0.contains_key(&forward) {
                 continue;
             }
             let (line, column) = line_column(ctx.source(), span.start as usize);
             warnings.push(format!(
-                "{line}:{column}: client `{name}` is allowed port {port}, \
-                 which has no forward and so grants nothing"
+                "{line}:{column}: client `{client}` is allowed forward `{forward}`, \
+                 which is not configured and so grants nothing"
             ));
         }
         Ok(Config { key, forwards: forwards.0, allow_anonymous, clients: clients.clients, warnings })
@@ -169,7 +180,7 @@ fn secret_key(item: &Item<'_>) -> Result<SecretKey, Error> {
     SecretKey::from_str(text).map_err(|err| Error::custom_at(format!("invalid secret key, {err}"), item))
 }
 
-struct Forwards(BTreeMap<u16, SocketAddr>);
+struct Forwards(BTreeMap<String, Forward>);
 
 impl<'de> FromToml<'de> for Forwards {
     fn from_toml(ctx: &mut Context<'de>, item: &Item<'de>) -> Result<Self, Failed> {
@@ -179,20 +190,36 @@ impl<'de> FromToml<'de> for Forwards {
         let mut forwards = BTreeMap::new();
         let mut failed = false;
         for (key, value) in table.entries() {
-            let Ok(port) = key.name.parse::<u16>() else {
-                ctx.report_error_at("expected a port number as the key", key.span);
+            if !valid_forward_name(key.name) {
+                ctx.report_error_at(
+                    "expected a 1-63 character lowercase name using letters, digits, and interior hyphens",
+                    key.span,
+                );
+                failed = true;
+                continue;
+            }
+            let Ok(forward) = Forward::parse(ctx, value) else {
                 failed = true;
                 continue;
             };
-            let Some(address) = value.as_str().and_then(|text| text.parse::<SocketAddr>().ok()) else {
-                ctx.report_error_at("expected a socket address such as \"127.0.0.1:8080\"", value.span());
-                failed = true;
-                continue;
-            };
-            if forwards.insert(port, address).is_some() {
-                ctx.report_error_at("this port is configured more than once", key.span);
+            if forwards.insert(key.name.to_string(), forward).is_some() {
+                ctx.report_error_at("this forward name is configured more than once", key.span);
                 failed = true;
             }
+        }
+        let advertised: Vec<_> = forwards
+            .iter()
+            .enumerate()
+            .filter_map(|(id, (name, forward))| {
+                Some(AdvertisedForward { id: u16::try_from(id).ok()?, name: name.clone(), info: forward.info.clone() })
+            })
+            .collect();
+        if advertised.len() != forwards.len() {
+            ctx.report_error_at("at most 65536 forwards may be configured", item.span());
+            failed = true;
+        } else if encode_forwards(&advertised).is_err() {
+            ctx.report_error_at("the encoded forward catalog exceeds protocol limits", item.span());
+            failed = true;
         }
         if failed {
             return Err(Failed);
@@ -201,11 +228,35 @@ impl<'de> FromToml<'de> for Forwards {
     }
 }
 
+impl Forward {
+    fn parse<'de>(ctx: &mut Context<'de>, item: &Item<'de>) -> Result<Forward, Failed> {
+        let mut table = item.table_helper(ctx)?;
+        let target = table.required_mapped("target", socket_addr);
+        let info = table.optional::<String>("info").unwrap_or_default();
+        let empty = table.require_empty();
+        let target = target?;
+        empty?;
+        if info.len() > MAX_FORWARD_INFO_LEN {
+            ctx.report_error_at("forward descriptions may be at most 65535 UTF-8 bytes", item.span());
+            return Err(Failed);
+        }
+        Ok(Forward { target, info })
+    }
+}
+
+fn socket_addr(item: &Item<'_>) -> Result<SocketAddr, Error> {
+    let Some(text) = item.as_str() else {
+        return Err(Error::custom_at("expected a socket address string", item));
+    };
+    text.parse::<SocketAddr>()
+        .map_err(|_| Error::custom_at("expected a socket address such as \"127.0.0.1:8080\"", item))
+}
+
 #[derive(Default)]
 struct Clients {
     clients: Vec<Client>,
     /// Every `allow` entry and where it was written, for the cross-check against the forwards.
-    allowed: Vec<(String, u16, Span)>,
+    allowed: Vec<(String, String, Span)>,
 }
 
 impl<'de> FromToml<'de> for Clients {
@@ -239,13 +290,28 @@ impl<'de> FromToml<'de> for Clients {
 }
 
 impl Client {
-    fn parse<'de>(ctx: &mut Context<'de>, name: &str, item: &Item<'de>) -> Result<(Client, Vec<Spanned<u16>>), Failed> {
+    fn parse<'de>(
+        ctx: &mut Context<'de>,
+        name: &str,
+        item: &Item<'de>,
+    ) -> Result<(Client, Vec<Spanned<String>>), Failed> {
         let mut table = item.table_helper(ctx)?;
         let id = table.required_mapped("key", endpoint_id);
-        let allow = table.optional::<Vec<Spanned<u16>>>("allow");
+        let allow = table.optional::<Vec<Spanned<String>>>("allow");
         let empty = table.require_empty();
         let id = id?;
         empty?;
+        if allow.as_ref().is_some_and(|allow| {
+            allow.iter().any(|forward| {
+                if valid_forward_name(&forward.value) {
+                    return false;
+                }
+                ctx.report_error_at("expected a lowercase forward name", forward.span);
+                true
+            })
+        }) {
+            return Err(Failed);
+        }
         let allowed = allow.clone().unwrap_or_default();
         let client = Client {
             name: name.to_string(),
@@ -273,48 +339,56 @@ mod tests {
 
     #[test]
     fn anonymous_access_requires_explicit_opt_in() {
-        let source = format!("key = \"{}\"\n[forward]\n\"80\" = \"127.0.0.1:8080\"\n", key());
+        let source = format!("key = \"{}\"\n[forward.web]\ntarget = \"127.0.0.1:8080\"\n", key());
         let config = parse(&source, Path::new("test.toml")).unwrap();
         assert!(!config.allow_anonymous);
+        assert!(config.forwards["web"].info.is_empty());
 
-        let source = format!("key = \"{}\"\nallow_anonymous = true\n[forward]\n\"80\" = \"127.0.0.1:8080\"\n", key());
+        let source = format!(
+            "key = \"{}\"\nallow_anonymous = true\n[forward.web]\ntarget = \"127.0.0.1:8080\"\ninfo = \"Web UI\"\n",
+            key()
+        );
         let config = parse(&source, Path::new("test.toml")).unwrap();
         assert!(config.allow_anonymous);
+        assert_eq!(config.forwards["web"].info, "Web UI");
     }
 
     #[test]
-    fn rejects_ports_with_duplicate_numeric_values() {
-        let source =
-            format!("key = \"{}\"\n[forward]\n\"80\" = \"127.0.0.1:8080\"\n\"080\" = \"127.0.0.1:8081\"\n", key());
+    fn rejects_legacy_port_entries_and_invalid_names() {
+        let source = format!("key = \"{}\"\n[forward]\n\"80\" = \"127.0.0.1:8080\"\n", key());
         let error = parse(&source, Path::new("test.toml")).unwrap_err();
-        assert!(error.to_string().contains("port is configured more than once"));
+        assert!(error.to_string().contains("table"), "{error:#}");
+
+        let source = format!("key = \"{}\"\n[forward.Admin]\ntarget = \"127.0.0.1:8080\"\n", key());
+        let error = parse(&source, Path::new("test.toml")).unwrap_err();
+        assert!(error.to_string().contains("lowercase name"));
     }
 
     #[test]
     fn rejects_duplicate_client_ids() {
         let client = SecretKey::generate().public();
         let source = format!(
-            "key = \"{}\"\n[forward]\n\"80\" = \"127.0.0.1:8080\"\n[client.alice]\nkey = \"{client}\"\n[client.bob]\nkey = \"{client}\"\n",
+            "key = \"{}\"\n[forward.web]\ntarget = \"127.0.0.1:8080\"\n[client.alice]\nkey = \"{client}\"\n[client.bob]\nkey = \"{client}\"\n",
             key()
         );
         let error = parse(&source, Path::new("test.toml")).unwrap_err();
         assert!(error.to_string().contains("client public key is configured more than once"));
     }
 
-    /// An `allow` entry naming a port with no forward is almost always a typo. It stays
+    /// An `allow` entry naming a missing forward is almost always a typo. It stays
     /// harmless at runtime, so it warns with its position rather than refusing to start.
     #[test]
     fn warns_about_an_allow_entry_with_no_forward() {
         let client = SecretKey::generate().public();
         let source = format!(
-            "key = \"{}\"\n[forward]\n\"80\" = \"127.0.0.1:8080\"\n[client.alice]\nkey = \"{client}\"\nallow = [80, 9999]\n",
+            "key = \"{}\"\n[forward.web]\ntarget = \"127.0.0.1:8080\"\n[client.alice]\nkey = \"{client}\"\nallow = [\"web\", \"missing\"]\n",
             key()
         );
         let config = parse(&source, Path::new("test.toml")).unwrap();
         assert_eq!(config.warnings.len(), 1, "{:?}", config.warnings);
         let warning = &config.warnings[0];
         assert!(warning.contains("test.toml:6:"), "{warning}");
-        assert!(warning.contains("9999"), "{warning}");
+        assert!(warning.contains("missing"), "{warning}");
         assert!(warning.contains("alice"), "{warning}");
     }
 
@@ -323,7 +397,7 @@ mod tests {
     fn a_matching_allow_entry_is_silent() {
         let client = SecretKey::generate().public();
         let source = format!(
-            "key = \"{}\"\n[forward]\n\"80\" = \"127.0.0.1:8080\"\n[client.alice]\nkey = \"{client}\"\nallow = [80]\n",
+            "key = \"{}\"\n[forward.web]\ntarget = \"127.0.0.1:8080\"\n[client.alice]\nkey = \"{client}\"\nallow = [\"web\"]\n",
             key()
         );
         let config = parse(&source, Path::new("test.toml")).unwrap();
@@ -334,7 +408,7 @@ mod tests {
     fn rejects_anonymous_mode_with_client_rules() {
         let client = SecretKey::generate().public();
         let source = format!(
-            "key = \"{}\"\nallow_anonymous = true\n[forward]\n\"80\" = \"127.0.0.1:8080\"\n[client.alice]\nkey = \"{client}\"\n",
+            "key = \"{}\"\nallow_anonymous = true\n[forward.web]\ntarget = \"127.0.0.1:8080\"\n[client.alice]\nkey = \"{client}\"\n",
             key()
         );
         let error = parse(&source, Path::new("test.toml")).unwrap_err();

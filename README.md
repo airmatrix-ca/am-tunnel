@@ -1,8 +1,8 @@
 # am-server / am-client
 
 TCP tunnelling over [iroh](https://github.com/n0-computer/iroh). A server exposes a fixed set of
-TCP backends under a static cryptographic identity. Clients connect to that identity and map the
-exposed ports onto local listeners.
+named TCP backends under a static cryptographic identity. Clients connect to that identity and map
+the exposed forwards onto local listeners.
 
 Clients reach the server by public key. Direct connections are made through NATs where possible,
 falling back to a relay, so neither side needs a routable address or an open firewall port.
@@ -28,16 +28,19 @@ key = "168747a0ac85e0009ab70b2693ad24f1b74e218904ba505b04e5d3bf858b6037"
 # public key: 26a34fb973f2a1d98c3701ba3d3c7ee7696fec5fbcb26722e23fad00b1d91a0f
 ```
 
-Put the `key` line in a config file and list the forwards to offer. The left side of each entry is
-the port clients ask for, the right side is the backend it reaches:
+Put the `key` line in a config file and list the forwards to offer. Each forward has a short public
+name, a private backend target, and an optional description clients can display:
 
 ```toml
 key = "168747a0ac85e0009ab70b2693ad24f1b74e218904ba505b04e5d3bf858b6037"
 allow_anonymous = true
 
-[forward]
-"9304" = "192.168.0.2:3249"
-"3821" = "127.0.0.1:44"
+[forward.admin-http]
+target = "192.168.0.2:3249"
+info = "HTTP endpoint of the Admin interface for the system controller."
+
+[forward.ssh]
+target = "127.0.0.1:44"
 ```
 
 ```
@@ -52,27 +55,41 @@ account running the server, since it holds the secret key.
 
 ## Joining
 
+First, see the forwards this client is authorised to use:
+
 ```
-am-client join -d 9304:9304 -d 3821:3821 --server 26a34fb973f2a1d98c3701ba3d3c7ee7696fec5fbcb26722e23fad00b1d91a0f
+am-client forwards --server 26a34fb973f2a1d98c3701ba3d3c7ee7696fec5fbcb26722e23fad00b1d91a0f
 ```
 
-Each `-d` takes `[BIND:]LOCAL:REMOTE`. `LOCAL` is the port to listen on, `REMOTE` is the port the
+```
+NAME        INFO
+admin-http  HTTP endpoint of the Admin interface for the system controller.
+ssh
+```
+
+Map one or more of those names onto local listeners:
+
+```
+am-client join -d 9304:admin-http -d 3821:ssh --server 26a34fb973f2a1d98c3701ba3d3c7ee7696fec5fbcb26722e23fad00b1d91a0f
+```
+
+Each `-d` takes `[BIND:]LOCAL:NAME`. `LOCAL` is the port to listen on and `NAME` is the forward the
 server offers. Connections to `127.0.0.1:9304` now reach `192.168.0.2:3249` through the server.
 
 The bind address defaults to `127.0.0.1`. Prefix a different one to share the tunnel with the rest
 of the network:
 
 ```
-am-client join -d 0.0.0.0:8080:9304 --server 26a34fb...
+am-client join -d 0.0.0.0:8080:admin-http --server 26a34fb...
 ```
 
 The listeners bind straight away, but nothing is dialled until a local connection arrives. That
-first connection dials the server, asks which ports it may open, and reports one it will not serve
+first connection dials the server, asks which named forwards it may open, and reports one it will not serve
 as a failure of that forward alone:
 
 ```
-WARN the server does not serve every mapped port  served=[9304] missing=[9999]
-WARN forward failed  error=the server does not serve 9999, it serves [9304]  remote=9999
+WARN the server does not serve every mapped forward  available=[`admin-http` (...)] missing=["missing"]
+WARN forward failed  error=the server does not serve `missing` ...  remote=missing
 ```
 
 With no forward running for five minutes the connection is closed and the next local connection
@@ -80,7 +97,7 @@ dials again. `--idle-timeout` changes how long that is, taking `30s`, `5m`, `1h`
 of seconds, and `0` holds the connection open for the life of the process:
 
 ```
-am-client join -d 9304:9304 --server 26a34fb... --idle-timeout 30s
+am-client join -d 9304:admin-http --server 26a34fb... --idle-timeout 30s
 ```
 
 ## Access control
@@ -91,19 +108,22 @@ identities:
 ```toml
 key = "168747a0ac85e0009ab70b2693ad24f1b74e218904ba505b04e5d3bf858b6037"
 
-[forward]
-"9304" = "192.168.0.2:3249"
-"3821" = "127.0.0.1:44"
+[forward.admin-http]
+target = "192.168.0.2:3249"
+info = "System controller"
+
+[forward.ssh]
+target = "127.0.0.1:44"
 
 [client.alice]
 key = "072797d5b7c76dacf8200e24037b993f1673ab0e24cd949e7d9f19f4423d3329"
-allow = [9304]
+allow = ["admin-http"]
 
 [client.bob]
 key = "abbd231a5221229b6805acac6fdbdb2e85c777ee14e01d43e001bac38df470c6"
 ```
 
-`allow` limits a client to those ports. Leave it out and the client gets every forward, as bob does
+`allow` limits a client to those named forwards. Leave it out and the client gets every forward, as bob does
 above. Connections from any other key are refused during the handshake.
 
 For a deliberately open server, set `allow_anonymous = true` and do not add any `[client]`
@@ -123,7 +143,7 @@ client public key: 072797d5...
 Put the client public key in a `[client.<name>]` section, then join normally:
 
 ```
-am-client join -d 9304:9304 --server 26a34fb...
+am-client join -d 9304:admin-http --server 26a34fb...
 ```
 
 `join` creates the identity itself if necessary, so it is also safe to try joining first; an
@@ -142,11 +162,16 @@ allowlists must survive moving the client to another machine; the secret keys ar
 | --- | --- | --- |
 | `key` | yes | Secret key of the server, 64 hex characters from `am-server keygen`. |
 | `allow_anonymous` | no | Permit unlisted clients to use every forward. Defaults to `false` and cannot be combined with `[client]`. |
-| `forward.<port>` | yes | Backend address a client reaches by asking for `<port>`. |
+| `forward.<name>.target` | yes | Backend socket address reached through the named forward. |
+| `forward.<name>.info` | no | Human-readable description shown to authorised clients. |
 | `client.<name>.key` | with a `[client]` section | Public key of an authorised client. |
-| `client.<name>.allow` | no | Ports that client may ask for. Defaults to all of them. |
+| `client.<name>.allow` | no | Forward names that client may ask for. Defaults to all of them. |
 
 Every parse error is reported with its position, so one run surfaces the whole list.
+
+Forward names are lowercase ASCII slugs of 1–63 characters. They may contain letters, digits, and
+interior hyphens. This named configuration replaces the earlier port-keyed format; update clients
+and servers together because the catalog wire shape changed without a protocol version change.
 
 ## Logging
 
@@ -162,7 +187,7 @@ Connection logs distinguish the selected iroh path:
   direct path.
 - `proxying TCP connection` identifies each active TCP forwarding attempt. Its `path` field is
   `p2p`, `relay`, `custom`, or `unknown`. Server-side messages also include the client identity,
-  configured client name, requested port, and backend.
+  configured client name, requested forward, and backend.
 
 ## Behaviour worth knowing
 
@@ -177,7 +202,7 @@ Connection logs distinguish the selected iroh path:
 - The client deliberately runs its connection and forwarding tasks on one thread. This keeps
   scheduling overhead and latency down for its intended modest-throughput workload; benchmarks for
   this implementation were better than with a multithreaded client runtime.
-- The port list is fetched on every dial, so a client that has been idle picks up a server whose
+- The forward catalog is fetched on every dial, so a client that has been idle picks up a server whose
   forwards have changed. A client holding a live connection does not, and each connection to a port
   the server has since dropped fails with a logged warning until it reconnects.
 - A dial that wins no connection within 30 seconds gives up rather than leaving the local socket

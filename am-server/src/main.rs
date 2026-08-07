@@ -3,7 +3,7 @@
 mod config;
 
 use std::{
-    collections::BTreeMap,
+    collections::HashMap,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -11,10 +11,11 @@ use std::{
 };
 
 use am_proto::{
-    ALPN, CLOSE_BUSY, CLOSE_UNAUTHORISED, PathKind, PathWatch, RESET_BUSY, RESET_FORBIDDEN, RESET_PROTOCOL,
-    RESET_UNKNOWN_PORT, RESET_UNREACHABLE, STREAM_OPEN, STREAM_QUERY, STREAMS_PER_CONNECTION, forward_bidi,
-    transport_config, watch_connection_path, write_ports,
+    ALPN, AdvertisedForward, CLOSE_BUSY, CLOSE_UNAUTHORISED, PathKind, PathWatch, RESET_BUSY, RESET_FORBIDDEN,
+    RESET_PROTOCOL, RESET_UNKNOWN_FORWARD, RESET_UNREACHABLE, STREAM_OPEN, STREAM_QUERY, STREAMS_PER_CONNECTION,
+    encode_forwards, forward_bidi, transport_config, watch_connection_path,
 };
+use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use iroh::{
     Endpoint, EndpointId, SecretKey,
@@ -92,22 +93,17 @@ async fn serve(path: &Path) -> Result<()> {
     for warning in &config.warnings {
         kvlog::warn!("configuration warning", detail = %warning);
     }
-    let mut clients = Vec::with_capacity(config.clients.len());
-    for client in config.clients {
-        clients.push(Arc::new(Client::new(client)));
-    }
-    let server = Arc::new(Server {
-        forwards: config.forwards,
-        clients,
-        allow_anonymous: config.allow_anonymous,
-        connection_slots: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
-        stream_slots: Arc::new(Semaphore::new(STREAM_LIMIT)),
-        stop_accepting_streams: CancellationToken::new(),
-        stream_acceptors: TaskTracker::new(),
-        forwards_running: TaskTracker::new(),
-    });
+    let key = config.key;
+    let allow_anonymous = config.allow_anonymous;
+    let clients = config.clients;
+    let forwards = config
+        .forwards
+        .into_iter()
+        .map(|(name, forward)| Forward { name, target: forward.target, info: forward.info })
+        .collect();
+    let server = Arc::new(Server::new(forwards, clients, allow_anonymous)?);
     let endpoint = Endpoint::builder(presets::N0)
-        .secret_key(config.key)
+        .secret_key(key)
         .transport_config(transport_config(STREAMS_PER_CONNECTION))
         .hooks(Admission { server: server.clone() })
         .bind()
@@ -120,15 +116,15 @@ async fn serve(path: &Path) -> Result<()> {
         "serving",
         key = %endpoint.id(),
         clients = server.clients.len(),
-        allow_anonymous = server.allow_anonymous,
+        allow_anonymous = server.anonymous.is_some(),
         connection_limit = CONNECTION_LIMIT,
         stream_limit = STREAM_LIMIT,
         streams_per_connection = STREAMS_PER_CONNECTION,
         client_connection_limit = CLIENT_CONNECTION_LIMIT,
         client_stream_limit = CLIENT_STREAM_LIMIT,
     );
-    for (port, backend) in &server.forwards {
-        kvlog::info!("forward", port = *port, backend = %backend);
+    for forward in &server.forwards {
+        kvlog::info!("forward", name = forward.name.as_str(), target = %forward.target, info = forward.info.as_str());
     }
 
     let filtering = server.clone();
@@ -153,9 +149,11 @@ async fn serve(path: &Path) -> Result<()> {
 /// The forwards on offer and who may ask for them.
 #[derive(Debug)]
 struct Server {
-    forwards: BTreeMap<u16, SocketAddr>,
+    /// Sorted by name, with each position serving as the compact wire ID.
+    forwards: Vec<Forward>,
     clients: Vec<Arc<Client>>,
-    allow_anonymous: bool,
+    /// The all-forwards profile used for clients not listed in the configuration.
+    anonymous: Option<Arc<AccessProfile>>,
     connection_slots: Arc<Semaphore>,
     stream_slots: Arc<Semaphore>,
     /// Signals every established connection to stop accepting new streams.
@@ -166,50 +164,82 @@ struct Server {
     forwards_running: TaskTracker,
 }
 
+/// One configured forward and its private backend.
+#[derive(Debug)]
+struct Forward {
+    name: String,
+    target: SocketAddr,
+    info: String,
+}
+
 /// One authorised client, and the share of the server it may hold at once.
 ///
 /// The per-client slots are what stop one client denying service to the others, either by
 /// reconnecting in a loop or simply by opening every forward it is allowed.
 #[derive(Debug)]
 struct Client {
-    config: config::Client,
+    name: String,
+    id: EndpointId,
+    profile: Arc<AccessProfile>,
     connection_slots: Arc<Semaphore>,
     stream_slots: Arc<Semaphore>,
 }
 
 impl Client {
-    fn new(config: config::Client) -> Client {
+    fn new(name: String, id: EndpointId, profile: Arc<AccessProfile>) -> Client {
         Client {
-            config,
+            name,
+            id,
+            profile,
             connection_slots: Arc::new(Semaphore::new(CLIENT_CONNECTION_LIMIT)),
             stream_slots: Arc::new(Semaphore::new(CLIENT_STREAM_LIMIT)),
         }
     }
 }
 
+/// Immutable authorization and wire catalog shared by every client with the same grants.
+#[derive(Debug)]
+struct AccessProfile {
+    /// Sorted compact IDs, or [`None`] when every configured forward is allowed.
+    allowed: Option<Arc<[u16]>>,
+    /// Encoded once and handed to QUIC as shared storage for every query response.
+    catalog: Bytes,
+}
+
+impl AccessProfile {
+    fn permits(&self, id: u16) -> bool {
+        self.allowed.as_ref().is_none_or(|allowed| allowed.binary_search(&id).is_ok())
+    }
+}
+
 /// What one connected client may ask for.
 #[derive(Clone)]
 enum Access {
-    Anonymous,
+    Anonymous(Arc<AccessProfile>),
     Client(Arc<Client>),
 }
 
 impl Access {
     fn name(&self) -> &str {
         match self {
-            Access::Anonymous => "anonymous",
-            Access::Client(client) => &client.config.name,
+            Access::Anonymous(_) => "anonymous",
+            Access::Client(client) => &client.name,
         }
     }
 
-    fn permits(&self, port: u16) -> bool {
-        let Access::Client(client) = self else {
-            return true;
-        };
-        let Some(allow) = &client.config.allow else {
-            return true;
-        };
-        allow.contains(&port)
+    fn profile(&self) -> &AccessProfile {
+        match self {
+            Access::Anonymous(profile) => profile,
+            Access::Client(client) => &client.profile,
+        }
+    }
+
+    fn permits(&self, id: u16) -> bool {
+        self.profile().permits(id)
+    }
+
+    fn catalog(&self) -> &Bytes {
+        &self.profile().catalog
     }
 
     /// Takes one of this client's own slots, if it has any of that kind left.
@@ -239,27 +269,79 @@ enum Slot {
 }
 
 impl Server {
+    fn new(forwards: Vec<Forward>, configured_clients: Vec<config::Client>, allow_anonymous: bool) -> Result<Server> {
+        let advertised: Vec<_> = forwards
+            .iter()
+            .enumerate()
+            .map(|(id, forward)| AdvertisedForward {
+                id: id as u16,
+                name: forward.name.clone(),
+                info: forward.info.clone(),
+            })
+            .collect();
+        let all =
+            Arc::new(AccessProfile { allowed: None, catalog: Bytes::from(encode_forwards(&advertised).anyerr()?) });
+
+        // Profiles are keyed by their normalized ID set so repeated or reordered allow-lists
+        // share both the authorization index and the encoded catalog.
+        let mut profiles: HashMap<Arc<[u16]>, Arc<AccessProfile>> = HashMap::new();
+        let mut clients = Vec::with_capacity(configured_clients.len());
+        for client in configured_clients {
+            let profile = match client.allow {
+                None => all.clone(),
+                Some(names) => {
+                    let mut ids = Vec::with_capacity(names.len());
+                    for name in names {
+                        if let Ok(id) = forwards.binary_search_by(|forward| forward.name.as_str().cmp(&name)) {
+                            ids.push(id as u16);
+                        }
+                    }
+                    ids.sort_unstable();
+                    ids.dedup();
+                    if ids.len() == forwards.len() {
+                        all.clone()
+                    } else {
+                        let ids: Arc<[u16]> = ids.into();
+                        if let Some(profile) = profiles.get(&ids) {
+                            profile.clone()
+                        } else {
+                            let catalog: Vec<_> = ids.iter().map(|id| advertised[*id as usize].clone()).collect();
+                            let profile = Arc::new(AccessProfile {
+                                allowed: Some(ids.clone()),
+                                catalog: Bytes::from(encode_forwards(&catalog).anyerr()?),
+                            });
+                            profiles.insert(ids, profile.clone());
+                            profile
+                        }
+                    }
+                }
+            };
+            clients.push(Arc::new(Client::new(client.name, client.id, profile)));
+        }
+
+        Ok(Server {
+            forwards,
+            clients,
+            anonymous: allow_anonymous.then(|| all.clone()),
+            connection_slots: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
+            stream_slots: Arc::new(Semaphore::new(STREAM_LIMIT)),
+            stop_accepting_streams: CancellationToken::new(),
+            stream_acceptors: TaskTracker::new(),
+            forwards_running: TaskTracker::new(),
+        })
+    }
+
     fn access(&self, id: EndpointId) -> Option<Access> {
         for client in &self.clients {
-            if client.config.id == id {
+            if client.id == id {
                 return Some(Access::Client(client.clone()));
             }
         }
-        self.allow_anonymous.then_some(Access::Anonymous)
+        self.anonymous.clone().map(Access::Anonymous)
     }
 
-    fn ports(&self, access: &Access) -> Vec<u16> {
-        let mut ports = Vec::new();
-        for port in self.forwards.keys() {
-            if access.permits(*port) {
-                ports.push(*port);
-            }
-        }
-        ports
-    }
-
-    fn backend(&self, port: u16) -> Option<SocketAddr> {
-        self.forwards.get(&port).copied()
+    fn forward(&self, id: u16) -> Option<&Forward> {
+        self.forwards.get(id as usize)
     }
 }
 
@@ -399,12 +481,11 @@ async fn stream(
     }
     match kind[0] {
         STREAM_QUERY => {
-            let ports = server.ports(&access);
-            write_ports(&mut send, &ports).await.anyerr()?;
+            send.write_chunk(access.catalog().clone()).await.anyerr()?;
             send.finish().anyerr()?;
             Ok(())
         }
-        STREAM_OPEN => open(server, access, client, &path, send, recv).await,
+        STREAM_OPEN => open(&server, &access, client, &path, send, recv).await,
         _ => {
             reject(send, recv, RESET_PROTOCOL);
             Ok(())
@@ -413,15 +494,15 @@ async fn stream(
 }
 
 async fn open(
-    server: Arc<Server>,
-    access: Access,
+    server: &Server,
+    access: &Access,
     client: EndpointId,
     path: &PathWatch,
     send: SendStream,
     mut recv: RecvStream,
 ) -> Result<()> {
-    let mut port = [0u8; 2];
-    match timeout(STREAM_HEADER_TIMEOUT, recv.read_exact(&mut port)).await {
+    let mut id = [0u8; 2];
+    match timeout(STREAM_HEADER_TIMEOUT, recv.read_exact(&mut id)).await {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
             kvlog::warn!("malformed open header", client = %client, error = %err);
@@ -434,28 +515,30 @@ async fn open(
             return Ok(());
         }
     }
-    let port = u16::from_be_bytes(port);
+    let id = u16::from_be_bytes(id);
 
-    if !access.permits(port) {
+    let Some(forward) = server.forward(id) else {
+        kvlog::warn!(
+            "refused forward, no such ID",
+            client = %client,
+            name = access.name(),
+            forward_id = id,
+        );
+        reject(send, recv, RESET_UNKNOWN_FORWARD);
+        return Ok(());
+    };
+    if !access.permits(id) {
         kvlog::warn!(
             "refused forward, not allowed",
             client = %client,
             name = access.name(),
-            port = port,
+            forward = forward.name.as_str(),
+            forward_id = id,
         );
         reject(send, recv, RESET_FORBIDDEN);
         return Ok(());
     }
-    let Some(backend) = server.backend(port) else {
-        kvlog::warn!(
-            "refused forward, no such port",
-            client = %client,
-            name = access.name(),
-            port = port,
-        );
-        reject(send, recv, RESET_UNKNOWN_PORT);
-        return Ok(());
-    };
+    let backend = forward.target;
 
     let tcp = match timeout(BACKEND_CONNECT_TIMEOUT, TcpStream::connect(backend)).await {
         Ok(Ok(tcp)) => tcp,
@@ -464,6 +547,7 @@ async fn open(
                 "backend unreachable",
                 client = %client,
                 name = access.name(),
+                forward = forward.name.as_str(),
                 backend = %backend,
                 error = %err,
             );
@@ -475,6 +559,7 @@ async fn open(
                 "backend connection timed out",
                 client = %client,
                 name = access.name(),
+                forward = forward.name.as_str(),
                 backend = %backend,
             );
             reject(send, recv, RESET_UNREACHABLE);
@@ -486,7 +571,8 @@ async fn open(
         "proxying TCP connection",
         client = %client,
         name = access.name(),
-        port = port,
+        forward = forward.name.as_str(),
+        forward_id = id,
         backend = %backend,
         path = path.kind().as_str(),
     );
@@ -512,26 +598,28 @@ fn reject(mut send: SendStream, mut recv: RecvStream, code: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use am_proto::decode_forwards;
 
     fn server(allow_anonymous: bool, clients: Vec<config::Client>) -> Server {
-        Server {
-            forwards: BTreeMap::from([
-                (80, "127.0.0.1:8080".parse().unwrap()),
-                (81, "127.0.0.1:8081".parse().unwrap()),
-            ]),
-            clients: clients.into_iter().map(|c| Arc::new(Client::new(c))).collect(),
+        Server::new(
+            vec![
+                Forward { name: "admin-http".into(), target: "127.0.0.1:8080".parse().unwrap(), info: "Admin".into() },
+                Forward { name: "ssh".into(), target: "127.0.0.1:8081".parse().unwrap(), info: String::new() },
+            ],
+            clients,
             allow_anonymous,
-            connection_slots: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
-            stream_slots: Arc::new(Semaphore::new(STREAM_LIMIT)),
-            stop_accepting_streams: CancellationToken::new(),
-            stream_acceptors: TaskTracker::new(),
-            forwards_running: TaskTracker::new(),
-        }
+        )
+        .unwrap()
     }
 
-    fn client(allow: Option<Vec<u16>>) -> (EndpointId, config::Client) {
+    fn client(allow: Option<Vec<&str>>) -> (EndpointId, config::Client) {
         let id = SecretKey::generate().public();
+        let allow = allow.map(|allow| allow.into_iter().map(str::to_string).collect());
         (id, config::Client { name: "alice".to_string(), id, allow })
+    }
+
+    fn catalog(access: &Access) -> Vec<AdvertisedForward> {
+        decode_forwards(access.catalog()).unwrap()
     }
 
     #[test]
@@ -541,51 +629,49 @@ mod tests {
     }
 
     #[test]
-    fn enforces_per_client_ports() {
-        let (key, alice) = client(Some(vec![80]));
+    fn enforces_per_client_forwards() {
+        let (key, alice) = client(Some(vec!["admin-http"]));
         let server = server(false, vec![alice]);
         let access = server.access(key).unwrap();
-        assert!(access.permits(80));
-        assert!(!access.permits(81));
+        assert!(access.permits(0));
+        assert!(!access.permits(1));
         assert!(server.access(SecretKey::generate().public()).is_none());
     }
 
     #[test]
-    fn explicit_anonymous_mode_permits_all_ports() {
+    fn explicit_anonymous_mode_permits_all_forwards() {
         let server = server(true, Vec::new());
         let access = server.access(SecretKey::generate().public()).unwrap();
-        assert!(access.permits(80));
-        assert!(access.permits(81));
+        assert!(access.permits(0));
+        assert!(access.permits(1));
     }
 
     /// The query reply drives the client's start-up check, so it has to list exactly the
     /// forwards this client can actually open, and each of those has to resolve to a backend.
     #[test]
     fn the_query_reply_lists_exactly_the_openable_forwards() {
-        let (key, alice) = client(Some(vec![81]));
+        let (key, alice) = client(Some(vec!["ssh"]));
         let server = server(false, vec![alice]);
         let access = server.access(key).unwrap();
 
-        assert_eq!(server.ports(&access), vec![81]);
-        for port in server.ports(&access) {
-            assert!(server.backend(port).is_some());
-        }
-        assert_eq!(server.backend(81), "127.0.0.1:8081".parse().ok());
-        assert_eq!(server.backend(82), None);
+        assert_eq!(catalog(&access), vec![AdvertisedForward { id: 1, name: "ssh".into(), info: String::new() }]);
+        assert_eq!(server.forward(1).map(|forward| forward.target), "127.0.0.1:8081".parse().ok());
+        assert!(server.forward(2).is_none());
         assert_eq!(access.name(), "alice");
     }
 
-    /// An `allow` entry naming a port with no forward is accepted by the configuration parser.
-    /// It has to stay harmless: the port is never advertised and opening it is still refused.
+    /// An `allow` entry naming a missing forward is accepted by the configuration parser.
+    /// It has to stay harmless: the name is never advertised and opening it is still refused.
     #[test]
     fn an_allow_entry_without_a_forward_grants_nothing() {
-        let (key, alice) = client(Some(vec![80, 9999]));
+        let (key, alice) = client(Some(vec!["admin-http", "missing"]));
         let server = server(false, vec![alice]);
         let access = server.access(key).unwrap();
 
-        assert_eq!(server.ports(&access), vec![80]);
-        assert!(access.permits(9999));
-        assert_eq!(server.backend(9999), None);
+        assert_eq!(catalog(&access)[0].name, "admin-http");
+        assert!(access.permits(0));
+        assert!(!access.permits(1));
+        assert!(server.forwards.iter().all(|forward| forward.name != "missing"));
     }
 
     /// An empty `allow` list authorises the client but grants no forward, which is different
@@ -595,13 +681,32 @@ mod tests {
         let (key, alice) = client(Some(Vec::new()));
         let restricted = server(false, vec![alice]);
         let access = restricted.access(key).unwrap();
-        assert!(restricted.ports(&access).is_empty());
-        assert!(!access.permits(80));
+        assert!(catalog(&access).is_empty());
+        assert!(!access.permits(0));
 
         let (key, alice) = client(None);
         let unrestricted = server(false, vec![alice]);
         let access = unrestricted.access(key).unwrap();
-        assert_eq!(unrestricted.ports(&access), vec![80, 81]);
+        assert_eq!(
+            catalog(&access).iter().map(|forward| forward.name.as_str()).collect::<Vec<_>>(),
+            vec!["admin-http", "ssh"]
+        );
+    }
+
+    #[test]
+    fn normalized_access_profiles_share_their_authorization_and_catalog_storage() {
+        let (first_key, first) = client(Some(vec!["ssh", "ssh", "missing"]));
+        let (second_key, mut second) = client(Some(vec!["missing", "ssh"]));
+        second.name = "bob".into();
+        let server = server(false, vec![first, second]);
+        let first = server.access(first_key).unwrap();
+        let second = server.access(second_key).unwrap();
+
+        assert!(std::ptr::eq(first.profile(), second.profile()));
+        let first_catalog = first.catalog().clone();
+        let second_catalog = second.catalog().clone();
+        assert_eq!(first_catalog.as_ptr(), second_catalog.as_ptr());
+        assert_eq!(catalog(&first), vec![AdvertisedForward { id: 1, name: "ssh".into(), info: String::new() }]);
     }
 
     /// A listed client must run out of its own slots before it can exhaust the server wide
