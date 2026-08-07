@@ -142,62 +142,68 @@ impl std::fmt::Display for IdleTimeout {
     }
 }
 
-/// Single-threaded admission control for active forwards, and the clock the idle timeout reads.
+/// Tracks client-side forwards for local admission control and connection idling.
+///
+/// Each accepted local TCP connection becomes a forwarding task. The server cannot limit that
+/// work before the client spends resources to dial it, so the client applies its limit at the
+/// local accept boundary. The client also owns the reusable server connection, so it tracks when
+/// no forward can still be using that connection and its idle timeout may begin.
 #[derive(Clone)]
-struct ForwardSlots {
-    slots: Rc<Slots>,
+struct ForwardActivity {
+    state: Rc<ForwardActivityState>,
 }
 
-/// Free forwarding slots, and when the last forward handed one back leaving none in use.
-struct Slots {
+/// Mutable state shared by the activity handles and their [`ActiveForward`] guards.
+struct ForwardActivityState {
     limit: usize,
-    available: Cell<usize>,
+    active: Cell<usize>,
     idle_since: Cell<Instant>,
 }
 
-impl ForwardSlots {
+impl ForwardActivity {
     fn new(limit: usize) -> Self {
-        let slots = Slots { limit, available: Cell::new(limit), idle_since: Cell::new(Instant::now()) };
-        Self { slots: Rc::new(slots) }
+        let state = ForwardActivityState { limit, active: Cell::new(0), idle_since: Cell::new(Instant::now()) };
+        Self { state: Rc::new(state) }
     }
 
-    fn try_acquire(&self) -> Option<ForwardSlot> {
-        let available = self.slots.available.get();
-        if available == 0 {
+    /// Records a new forward, unless this client is already running its configured maximum.
+    fn try_start(&self) -> Option<ActiveForward> {
+        let active = self.state.active.get();
+        if active == self.state.limit {
             return None;
         }
-        self.slots.available.set(available - 1);
-        Some(ForwardSlot { slots: self.slots.clone() })
+        self.state.active.set(active + 1);
+        Some(ActiveForward { state: self.state.clone() })
     }
 
     /// How long no forward has been running, or [`None`] while at least one is.
     ///
-    /// A slot is taken before a forward dials and returned only once it is done, so this covers
-    /// the whole life of a forward rather than just the part that copies bytes.
+    /// An [`ActiveForward`] is created before a forward dials and lives until that forward is done,
+    /// so this covers the whole forward rather than just the part that copies bytes.
     fn idle_for(&self) -> Option<Duration> {
-        if self.slots.available.get() != self.slots.limit {
+        if self.state.active.get() != 0 {
             return None;
         }
-        Some(self.slots.idle_since.get().elapsed())
+        Some(self.state.idle_since.get().elapsed())
     }
 
     /// Restarts the idle clock, so a connection just closed is not judged idle again immediately.
-    fn touch(&self) {
-        self.slots.idle_since.set(Instant::now());
+    fn restart_idle_clock(&self) {
+        self.state.idle_since.set(Instant::now());
     }
 }
 
-/// Returns one forwarding slot even when its task is cancelled or panics.
-struct ForwardSlot {
-    slots: Rc<Slots>,
+/// Marks one client-side forward active until its task completes, is cancelled, or panics.
+struct ActiveForward {
+    state: Rc<ForwardActivityState>,
 }
 
-impl Drop for ForwardSlot {
+impl Drop for ActiveForward {
     fn drop(&mut self) {
-        let available = self.slots.available.get() + 1;
-        self.slots.available.set(available);
-        if available == self.slots.limit {
-            self.slots.idle_since.set(Instant::now());
+        let active = self.state.active.get() - 1;
+        self.state.active.set(active);
+        if active == 0 {
+            self.state.idle_since.set(Instant::now());
         }
     }
 }
@@ -381,7 +387,7 @@ async fn join(args: JoinArgs, identities: IdentityStore) -> Result<()> {
         failed_at: Cell::new(None),
         forwards_running: TaskTracker::new(),
     });
-    let forward_slots = ForwardSlots::new(FORWARD_LIMIT);
+    let forward_activity = ForwardActivity::new(FORWARD_LIMIT);
     let stop_listening = CancellationToken::new();
     let listeners_running = TaskTracker::new();
     kvlog::info!("joining", server = %args.server, idle_timeout = %args.idle_timeout);
@@ -398,17 +404,17 @@ async fn join(args: JoinArgs, identities: IdentityStore) -> Result<()> {
             forward_limit = FORWARD_LIMIT,
         );
         let tunnel = tunnel.clone();
-        let forward_slots = forward_slots.clone();
+        let forward_activity = forward_activity.clone();
         let stop_listening = stop_listening.clone();
         listeners_running
-            .spawn_local(async move { listen(tunnel, listener, remote, forward_slots, stop_listening).await });
+            .spawn_local(async move { listen(tunnel, listener, remote, forward_activity, stop_listening).await });
     }
 
     if let IdleTimeout::After(after) = args.idle_timeout {
         let tunnel = tunnel.clone();
-        let forward_slots = forward_slots.clone();
+        let forward_activity = forward_activity.clone();
         let stop_listening = stop_listening.clone();
-        listeners_running.spawn_local(close_when_idle(tunnel, forward_slots, after, stop_listening));
+        listeners_running.spawn_local(close_when_idle(tunnel, forward_activity, after, stop_listening));
     }
 
     tokio::signal::ctrl_c().await.anyerr()?;
@@ -541,13 +547,13 @@ impl Tunnel {
 
 /// Closes the connection once no forward has run for `after`.
 ///
-/// A forward holds its slot from before it dials until it is done, so `idle_for` reports nothing
-/// while one is alive and the connection in use is never the one closed. Closing takes the lock
-/// that dialling holds, so the two cannot interleave; a forward that loses the race simply finds
-/// no connection and dials, which is the path a server-side close already takes.
-async fn close_when_idle(tunnel: Rc<Tunnel>, slots: ForwardSlots, after: Duration, stop: CancellationToken) {
+/// An [`ActiveForward`] covers dialing through completion, so `idle_for` reports nothing while a
+/// forward could use the connection and the connection in use is never the one closed. Closing
+/// takes the lock that dialing holds, so the two cannot interleave; a forward that loses the race
+/// simply finds no connection and dials, which is the path a server-side close already takes.
+async fn close_when_idle(tunnel: Rc<Tunnel>, activity: ForwardActivity, after: Duration, stop: CancellationToken) {
     loop {
-        let wait = match slots.idle_for() {
+        let wait = match activity.idle_for() {
             Some(idle) => after.saturating_sub(idle),
             None => after,
         };
@@ -556,9 +562,9 @@ async fn close_when_idle(tunnel: Rc<Tunnel>, slots: ForwardSlots, after: Duratio
             _ = stop.cancelled() => return,
             _ = sleep(wait) => {}
         }
-        if slots.idle_for().is_some_and(|idle| idle >= after) {
+        if activity.idle_for().is_some_and(|idle| idle >= after) {
             tunnel.disconnect().await;
-            slots.touch();
+            activity.restart_idle_clock();
         }
     }
 }
@@ -603,7 +609,7 @@ async fn listen(
     tunnel: Rc<Tunnel>,
     listener: TcpListener,
     remote: Rc<str>,
-    forward_slots: ForwardSlots,
+    forward_activity: ForwardActivity,
     stop: CancellationToken,
 ) {
     loop {
@@ -623,7 +629,7 @@ async fn listen(
             }
         };
         tcp.set_nodelay(true).ok();
-        let Some(forward_slot) = forward_slots.try_acquire() else {
+        let Some(active_forward) = forward_activity.try_start() else {
             kvlog::warn!(
                 "local connection refused, forwarding limit reached",
                 peer = %peer,
@@ -636,7 +642,7 @@ async fn listen(
             let tunnel = tunnel.clone();
             let remote = remote.clone();
             async move {
-                let _forward_slot = forward_slot;
+                let _active_forward = active_forward;
                 if let Err(err) = open(tunnel, tcp, peer, remote.as_ref()).await {
                     kvlog::warn!("forward failed", peer = %peer, remote = remote.as_ref(), error = %err);
                 }
@@ -826,28 +832,28 @@ mod tests {
         }
     }
 
-    /// The idle timeout is read from the forwarding slots, so the clock has to start when the
-    /// last forward ends rather than when any one of them does.
+    /// The idle timeout is read from client-side forward activity, so the clock has to start when
+    /// the last forward ends rather than when any one of them does.
     #[tokio::test(start_paused = true)]
     async fn the_idle_clock_starts_with_the_last_forward() {
-        let slots = ForwardSlots::new(2);
-        assert_eq!(slots.idle_for(), Some(Duration::ZERO));
+        let activity = ForwardActivity::new(2);
+        assert_eq!(activity.idle_for(), Some(Duration::ZERO));
 
-        let first = slots.try_acquire().expect("within the limit");
-        let second = slots.try_acquire().expect("within the limit");
-        assert!(slots.try_acquire().is_none(), "the slots went past their limit");
-        assert_eq!(slots.idle_for(), None);
+        let first = activity.try_start().expect("within the limit");
+        let second = activity.try_start().expect("within the limit");
+        assert!(activity.try_start().is_none(), "the client went past its forwarding limit");
+        assert_eq!(activity.idle_for(), None);
 
         drop(first);
-        assert_eq!(slots.idle_for(), None, "a forward that was still running counted as idle");
+        assert_eq!(activity.idle_for(), None, "a forward that was still running counted as idle");
         tokio::time::advance(Duration::from_secs(10)).await;
         drop(second);
-        assert_eq!(slots.idle_for(), Some(Duration::ZERO), "the idle clock did not start with the last forward");
+        assert_eq!(activity.idle_for(), Some(Duration::ZERO), "the idle clock did not start with the last forward");
 
         tokio::time::advance(Duration::from_secs(5)).await;
-        assert_eq!(slots.idle_for(), Some(Duration::from_secs(5)));
-        slots.touch();
-        assert_eq!(slots.idle_for(), Some(Duration::ZERO), "the idle clock was not restarted");
+        assert_eq!(activity.idle_for(), Some(Duration::from_secs(5)));
+        activity.restart_idle_clock();
+        assert_eq!(activity.idle_for(), Some(Duration::ZERO), "the idle clock was not restarted");
     }
 
     fn advertised(id: u16, name: &str, info: &str) -> AdvertisedForward {
@@ -998,14 +1004,14 @@ mod tests {
         timeout(Duration::from_secs(30), async {
             let server = stub_server(vec![advertised(7, "admin-http", "System controller")]).await;
             let tunnel = stub_tunnel(&server, vec!["admin-http"]).await;
-            let slots = ForwardSlots::new(1);
+            let activity = ForwardActivity::new(1);
             let stop = CancellationToken::new();
             assert!(tunnel.session.lock().await.is_none(), "the tunnel dialled before a forward asked it to");
 
-            let watching = close_when_idle(tunnel.clone(), slots.clone(), IDLE, stop.clone());
+            let watching = close_when_idle(tunnel.clone(), activity.clone(), IDLE, stop.clone());
             let forwarding = async {
-                // A slot is held across the dial, exactly as `listen` holds one across `open`.
-                let slot = slots.try_acquire().expect("within the limit");
+                // Activity covers the dial, exactly as `listen` tracks it across `open`.
+                let active_forward = activity.try_start().expect("within the limit");
                 let session = tunnel.connection().await.unwrap();
                 assert_eq!(session.forward_id("admin-http").unwrap(), 7, "the catalog did not come back from the dial");
 
@@ -1015,15 +1021,15 @@ mod tests {
                     "the connection was closed while a forward was still running"
                 );
 
-                drop(slot);
+                drop(active_forward);
                 sleep(IDLE * 5).await;
                 assert!(tunnel.session.lock().await.is_none(), "the idle connection was not closed");
                 assert!(session.connection.close_reason().is_some(), "the idle connection was dropped, not closed");
 
-                let slot = slots.try_acquire().expect("within the limit");
+                let active_forward = activity.try_start().expect("within the limit");
                 let session = tunnel.connection().await.unwrap();
                 assert!(session.connection.close_reason().is_none(), "the redial did not produce a live connection");
-                drop(slot);
+                drop(active_forward);
                 stop.cancel();
             };
             tokio::join!(watching, forwarding);
