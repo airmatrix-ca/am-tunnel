@@ -2,7 +2,7 @@
 
 mod identity;
 
-use std::{cell::Cell, fmt::Write as _, io, net::SocketAddr, rc::Rc, str::FromStr, time::Duration};
+use std::{cell::Cell, fmt::Write as _, net::SocketAddr, rc::Rc, str::FromStr, time::Duration};
 
 use am_proto::{
     ALPN, AdvertisedForward, CLOSE_UNAUTHORISED, MAX_CATALOG_SIZE, PathKind, PathWatch, STREAM_OPEN,
@@ -20,9 +20,9 @@ use n0_error::{Result, StdResultExt, bail_any};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::Mutex,
+    task::JoinSet,
     time::{Instant, sleep, timeout},
 };
-use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 #[global_allocator]
@@ -356,7 +356,7 @@ fn main() {
     let code = match result {
         Ok(()) => 0,
         Err(err) => {
-            kvlog::error!("fatal error", error = %format!("{err:#}"));
+            kvlog::error!("fatal error", error = %format_args!("{err:#}"));
             1
         }
     };
@@ -388,8 +388,7 @@ async fn join(args: JoinArgs, identities: IdentityStore) -> Result<()> {
         forwards_running: TaskTracker::new(),
     });
     let forward_activity = ForwardActivity::new(FORWARD_LIMIT);
-    let stop_listening = CancellationToken::new();
-    let listeners_running = TaskTracker::new();
+    let mut background = JoinSet::new();
     kvlog::info!("joining", server = %args.server, idle_timeout = %args.idle_timeout);
 
     for mapping in args.forwards {
@@ -403,25 +402,19 @@ async fn join(args: JoinArgs, identities: IdentityStore) -> Result<()> {
             remote = remote.as_ref(),
             forward_limit = FORWARD_LIMIT,
         );
-        let tunnel = tunnel.clone();
-        let forward_activity = forward_activity.clone();
-        let stop_listening = stop_listening.clone();
-        listeners_running
-            .spawn_local(async move { listen(tunnel, listener, remote, forward_activity, stop_listening).await });
+        background.spawn_local(listen(tunnel.clone(), listener, remote, forward_activity.clone()));
     }
 
     if let IdleTimeout::After(after) = args.idle_timeout {
         let tunnel = tunnel.clone();
         let forward_activity = forward_activity.clone();
-        let stop_listening = stop_listening.clone();
-        listeners_running.spawn_local(close_when_idle(tunnel, forward_activity, after, stop_listening));
+        background.spawn_local(close_when_idle(tunnel, forward_activity, after));
     }
 
     tokio::signal::ctrl_c().await.anyerr()?;
     kvlog::info!("shutting down, draining active forwards");
-    stop_listening.cancel();
-    listeners_running.close();
-    listeners_running.wait().await;
+    background.abort_all();
+    while background.join_next().await.is_some() {}
     tunnel.forwards_running.close();
     if timeout(SHUTDOWN_DRAIN_TIMEOUT, tunnel.forwards_running.wait()).await.is_err() {
         kvlog::warn!("forwards still running at shutdown, cutting them off", forwards = tunnel.forwards_running.len(),);
@@ -551,17 +544,13 @@ impl Tunnel {
 /// forward could use the connection and the connection in use is never the one closed. Closing
 /// takes the lock that dialing holds, so the two cannot interleave; a forward that loses the race
 /// simply finds no connection and dials, which is the path a server-side close already takes.
-async fn close_when_idle(tunnel: Rc<Tunnel>, activity: ForwardActivity, after: Duration, stop: CancellationToken) {
+async fn close_when_idle(tunnel: Rc<Tunnel>, activity: ForwardActivity, after: Duration) {
     loop {
         let wait = match activity.idle_for() {
             Some(idle) => after.saturating_sub(idle),
             None => after,
         };
-        tokio::select! {
-            biased;
-            _ = stop.cancelled() => return,
-            _ = sleep(wait) => {}
-        }
+        sleep(wait).await;
         if activity.idle_for().is_some_and(|idle| idle >= after) {
             tunnel.disconnect().await;
             activity.restart_idle_clock();
@@ -605,26 +594,13 @@ fn unauthorised(connection: &Connection) -> bool {
     close.error_code.into_inner() == u64::from(CLOSE_UNAUTHORISED)
 }
 
-async fn listen(
-    tunnel: Rc<Tunnel>,
-    listener: TcpListener,
-    remote: Rc<str>,
-    forward_activity: ForwardActivity,
-    stop: CancellationToken,
-) {
+async fn listen(tunnel: Rc<Tunnel>, listener: TcpListener, remote: Rc<str>, forward_activity: ForwardActivity) {
     loop {
-        let Some(accepted) = accept_until_cancelled(&listener, &stop).await else {
-            return;
-        };
-        let (tcp, peer) = match accepted {
+        let (tcp, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(err) => {
                 kvlog::warn!("accept failed", remote = remote.as_ref(), error = %err);
-                tokio::select! {
-                    biased;
-                    _ = stop.cancelled() => return,
-                    _ = sleep(ACCEPT_ERROR_BACKOFF) => {}
-                }
+                sleep(ACCEPT_ERROR_BACKOFF).await;
                 continue;
             }
         };
@@ -649,18 +625,6 @@ async fn listen(
             }
         };
         tunnel.forwards_running.spawn_local(forwarding);
-    }
-}
-
-/// Accepts one local TCP connection, giving shutdown priority when both events are ready.
-async fn accept_until_cancelled(
-    listener: &TcpListener,
-    stop: &CancellationToken,
-) -> Option<io::Result<(TcpStream, SocketAddr)>> {
-    tokio::select! {
-        biased;
-        _ = stop.cancelled() => None,
-        accepted = listener.accept() => Some(accepted),
     }
 }
 
@@ -748,6 +712,7 @@ mod tests {
     use am_proto::{AUTH_FRAME_LEN, AuthFrame, auth_binding, encode_forwards};
     use iroh::address_lookup::memory::MemoryLookup;
     use tokio::sync::oneshot;
+    use tokio_util::sync::CancellationToken;
 
     #[test]
     fn parses_default_and_explicit_bind_addresses() {
@@ -798,22 +763,6 @@ mod tests {
         let mapping: Mapping = "0:admin-http".parse().unwrap();
         assert_eq!(mapping.bind, "127.0.0.1:0".parse().unwrap());
         assert_eq!(mapping.remote, "admin-http");
-    }
-
-    #[tokio::test]
-    async fn listener_cancellation_interrupts_a_pending_accept() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let stop = CancellationToken::new();
-        let cancel = {
-            let stop = stop.clone();
-            async move {
-                tokio::task::yield_now().await;
-                stop.cancel();
-            }
-        };
-
-        let ((), accepted) = tokio::join!(cancel, accept_until_cancelled(&listener, &stop));
-        assert!(accepted.is_none(), "the listener accepted work after shutdown");
     }
 
     #[test]
@@ -1005,34 +954,43 @@ mod tests {
             let server = stub_server(vec![advertised(7, "admin-http", "System controller")]).await;
             let tunnel = stub_tunnel(&server, vec!["admin-http"]).await;
             let activity = ForwardActivity::new(1);
-            let stop = CancellationToken::new();
             assert!(tunnel.session.lock().await.is_none(), "the tunnel dialled before a forward asked it to");
 
-            let watching = close_when_idle(tunnel.clone(), activity.clone(), IDLE, stop.clone());
-            let forwarding = async {
-                // Activity covers the dial, exactly as `listen` tracks it across `open`.
-                let active_forward = activity.try_start().expect("within the limit");
-                let session = tunnel.connection().await.unwrap();
-                assert_eq!(session.forward_id("admin-http").unwrap(), 7, "the catalog did not come back from the dial");
+            let local = tokio::task::LocalSet::new();
+            local
+                .run_until(async {
+                    let watching = tokio::task::spawn_local(close_when_idle(tunnel.clone(), activity.clone(), IDLE));
+                    // Activity covers the dial, exactly as `listen` tracks it across `open`.
+                    let active_forward = activity.try_start().expect("within the limit");
+                    let session = tunnel.connection().await.unwrap();
+                    assert_eq!(
+                        session.forward_id("admin-http").unwrap(),
+                        7,
+                        "the catalog did not come back from the dial"
+                    );
 
-                sleep(IDLE * 5).await;
-                assert!(
-                    tunnel.session.lock().await.is_some(),
-                    "the connection was closed while a forward was still running"
-                );
+                    sleep(IDLE * 5).await;
+                    assert!(
+                        tunnel.session.lock().await.is_some(),
+                        "the connection was closed while a forward was still running"
+                    );
 
-                drop(active_forward);
-                sleep(IDLE * 5).await;
-                assert!(tunnel.session.lock().await.is_none(), "the idle connection was not closed");
-                assert!(session.connection.close_reason().is_some(), "the idle connection was dropped, not closed");
+                    drop(active_forward);
+                    sleep(IDLE * 5).await;
+                    assert!(tunnel.session.lock().await.is_none(), "the idle connection was not closed");
+                    assert!(session.connection.close_reason().is_some(), "the idle connection was dropped, not closed");
 
-                let active_forward = activity.try_start().expect("within the limit");
-                let session = tunnel.connection().await.unwrap();
-                assert!(session.connection.close_reason().is_none(), "the redial did not produce a live connection");
-                drop(active_forward);
-                stop.cancel();
-            };
-            tokio::join!(watching, forwarding);
+                    let active_forward = activity.try_start().expect("within the limit");
+                    let session = tunnel.connection().await.unwrap();
+                    assert!(
+                        session.connection.close_reason().is_none(),
+                        "the redial did not produce a live connection"
+                    );
+                    drop(active_forward);
+                    watching.abort();
+                    assert!(watching.await.unwrap_err().is_cancelled());
+                })
+                .await;
 
             tunnel.endpoint.close().await;
             server.close().await;
