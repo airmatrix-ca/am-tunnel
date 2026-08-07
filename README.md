@@ -10,60 +10,6 @@ cargo build --release
 
 Binaries land in `target/release/am-server` and `target/release/am-client`.
 
-## Release
-
-Install the `x86_64-unknown-linux-musl` Rust target and a musl linker, then build the same archive
-produced by CI:
-
-```
-rustup target add x86_64-unknown-linux-musl
-ci/build-release
-```
-
-The version defaults to the workspace package version. The archive and its `.sha256` checksum are
-written to `dist/`. To verify a downloaded release, place both files in the same directory and run:
-
-```
-sha256sum --check am-tunnel-<version>-x86_64-unknown-linux-musl.tar.gz.sha256
-```
-
-Pushing a tag named either `v<version>` or `<version>` runs this build and attaches both files to a
-GitHub Release. The tag version must match the workspace package version.
-
-## Serving
-
-Create the server identity. It prints the public key clients dial:
-
-```
-am-server keygen ./am-server.identity
-26a34fb973f2a1d98c3701ba3d3c7ee7696fec5fbcb26722e23fad00b1d91a0f
-```
-
-List the forwards to offer and the clients allowed to use them:
-
-```toml
-[forward.admin-http]
-target = "192.168.0.2:3249"
-info = "HTTP endpoint of the Admin interface for the system controller."
-
-[forward.ssh]
-target = "127.0.0.1:44"
-
-[client.alice]
-token = "072797d5b7c76dacf8200e24037b993f1673ab0e24cd949e7d9f19f4423d3329"
-allow = ["admin-http"]
-
-[client.bob]
-token = "abbd231a5221229b6805acac6fdbdb2e85c777ee14e01d43e001bac38df470c6"
-allow = "*"
-```
-
-```
-am-server serve --identity ./am-server.identity ./am-server.toml
-```
-
-Give clients the public key. Keep the identity file private.
-
 ## Joining
 
 Create this client's pairing token for the server:
@@ -110,6 +56,41 @@ option or `AM_CLIENT_IDENTITY_DIR` selects a different directory. Back it up to 
 authorization when moving to another machine. Copy it to let several machines connect under one
 configured client name.
 
+## Serving
+
+Create the server identity. It prints the public key clients dial:
+
+```
+am-server keygen ./am-server.identity
+26a34fb973f2a1d98c3701ba3d3c7ee7696fec5fbcb26722e23fad00b1d91a0f
+```
+
+List the forwards to offer and the clients allowed to use them:
+
+```toml
+[forward.admin-http]
+target = "192.168.0.2:3249"
+info = "HTTP endpoint of the Admin interface for the system controller."
+
+[forward.ssh]
+target = "127.0.0.1:44"
+
+[client.alice]
+token = "072797d5b7c76dacf8200e24037b993f1673ab0e24cd949e7d9f19f4423d3329"
+allow = ["admin-http"]
+
+[client.bob]
+token = "abbd231a5221229b6805acac6fdbdb2e85c777ee14e01d43e001bac38df470c6"
+allow = "*"
+```
+
+```
+am-server serve --identity ./am-server.identity ./am-server.toml
+```
+
+Give clients the public key. Keep the identity file private.
+
+
 ## Access control
 
 The server denies every client by default, and `allow` is fail-closed. A list grants exactly those
@@ -143,6 +124,27 @@ A reload may add, remove, or retarget forwards, and add, remove, or restrict cli
 connected and transfers already running are not interrupted, while the next thing a client opens is
 checked against the new configuration. A file that fails to parse is reported and the running
 configuration stays in place. The server identity is read only at startup.
+
+## Release
+
+Install the `x86_64-unknown-linux-musl` Rust target and a musl linker, then build the same archive
+produced by CI:
+
+```
+rustup target add x86_64-unknown-linux-musl
+ci/build-release
+```
+
+The version defaults to the workspace package version. The archive and its `.sha256` checksum are
+written to `dist/`. To verify a downloaded release, place both files in the same directory and run:
+
+```
+sha256sum --check am-tunnel-<version>-x86_64-unknown-linux-musl.tar.gz.sha256
+```
+
+Pushing a tag named either `v<version>` or `<version>` runs this build and attaches both files to a
+GitHub Release. The tag version must match the workspace package version.
+
 
 ## Running as a service
 
