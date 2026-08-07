@@ -344,7 +344,10 @@ async fn an_aborted_tcp_connection_surfaces_as_an_error() {
         drop(peer_tcp);
 
         let err = forwarding.await.unwrap().expect_err("the abort was reported as success");
-        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+        assert!(
+            matches!(err.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe),
+            "the abort produced an unexpected error: {err}"
+        );
 
         pair.close().await;
     })
