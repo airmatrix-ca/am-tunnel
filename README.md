@@ -33,7 +33,6 @@ name, a private backend target, and an optional description clients can display:
 
 ```toml
 key = "168747a0ac85e0009ab70b2693ad24f1b74e218904ba505b04e5d3bf858b6037"
-allow_anonymous = true
 
 [forward.admin-http]
 target = "192.168.0.2:3249"
@@ -41,14 +40,17 @@ info = "HTTP endpoint of the Admin interface for the system controller."
 
 [forward.ssh]
 target = "127.0.0.1:44"
+
+[client.alice]
+key = "072797d5b7c76dacf8200e24037b993f1673ab0e24cd949e7d9f19f4423d3329"
 ```
 
 ```
 am-server serve ./am-server.toml
 ```
 
-The `allow_anonymous` line explicitly opts this example into open access for anyone who learns the
-server's public identity. Omit it and configure client keys for the safer default described below.
+Every client must have its public key listed in a `[client]` section. The access-control section
+below explains how to create a client identity and restrict it to selected forwards.
 
 The public key is logged at startup. Give it to clients. Keep the config file readable only by the
 account running the server, since it holds the secret key.
@@ -126,11 +128,6 @@ key = "abbd231a5221229b6805acac6fdbdb2e85c777ee14e01d43e001bac38df470c6"
 `allow` limits a client to those named forwards. Leave it out and the client gets every forward, as bob does
 above. Connections from any other key are refused during the handshake.
 
-For a deliberately open server, set `allow_anonymous = true` and do not add any `[client]`
-sections. Anyone who learns the server public key may then use every forward. The server key is a
-public endpoint identity, not an access credential. The two modes cannot be combined, preventing
-a client from bypassing its `allow` restrictions with a fresh identity.
-
 The client keeps a separate persistent identity for each server. Before adding a client to the
 server configuration, create that identity and print its public key:
 
@@ -156,12 +153,47 @@ Identity secrets are stored as mode-0600 files under
 `AM_CLIENT_IDENTITY_DIR` to select a different location. Back up this directory if the server
 allowlists must survive moving the client to another machine; the secret keys are never printed.
 
+## Reloading
+
+The server re-reads its configuration file on `SIGHUP`, without restarting:
+
+```
+systemctl reload am-server
+```
+
+```
+kill -HUP $(pidof am-server)
+```
+
+Clients stay connected and TCP connections already being forwarded are not interrupted. A reload
+may add, remove, or retarget forwards, add or remove `[client]` sections, and change an `allow`
+list. Authorisation is checked after each new stream supplies its complete request, so narrowing
+an `allow` list or deleting a client stops it opening anything further while what it is already
+forwarding runs to completion.
+
+The server `key` is the one thing a reload cannot change, since the endpoint is already bound to
+that identity. A file that changes it is refused, as is one that fails to parse; both are reported
+with the position of the problem and leave the running configuration in place, so a config saved
+mid-edit cannot take a serving process down.
+
+A client holding a live connection does not see a *newly added* forward until it reconnects,
+because it asks for the catalog once per dial. Forward names it already knows keep working across
+a reload, including retargeted ones: a name holds the same wire ID for the life of the server
+process, and a name that is deleted and later added back regains that same ID.
+
+Each reload is reported in the log:
+
+```
+INFO reloaded configuration  forwards=2 clients=1 changed=true
+INFO configuration change  change=forwards added  names=["admin-http"]
+INFO configuration change  change=clients added  names=["alice"]
+```
+
 ## Configuration reference
 
 | Key | Required | Meaning |
 | --- | --- | --- |
 | `key` | yes | Secret key of the server, 64 hex characters from `am-server keygen`. |
-| `allow_anonymous` | no | Permit unlisted clients to use every forward. Defaults to `false` and cannot be combined with `[client]`. |
 | `forward.<name>.target` | yes | Backend socket address reached through the named forward. |
 | `forward.<name>.info` | no | Human-readable description shown to authorised clients. |
 | `client.<name>.key` | with a `[client]` section | Public key of an authorised client. |
@@ -172,6 +204,46 @@ Every parse error is reported with its position, so one run surfaces the whole l
 Forward names are lowercase ASCII slugs of 1–63 characters. They may contain letters, digits, and
 interior hyphens. This named configuration replaces the earlier port-keyed format; update clients
 and servers together because the catalog wire shape changed without a protocol version change.
+
+## Running as a service
+
+`contrib/am-server.service` is a systemd unit for the server. Install the binary, an account to
+run it as, and a configuration file only that account can read:
+
+```
+useradd --system --no-create-home --shell /usr/sbin/nologin am-server
+install -m 0755 target/release/am-server /usr/local/bin/am-server
+install -d -o am-server -g am-server -m 0700 /etc/am-server
+install -o am-server -g am-server -m 0600 am-server.toml /etc/am-server/am-server.toml
+install -m 0644 contrib/am-server.service /etc/systemd/system/am-server.service
+systemctl daemon-reload
+systemctl enable --now am-server
+```
+
+The public key clients dial is in the startup log:
+
+```
+journalctl -u am-server | grep serving
+```
+
+`systemctl reload am-server` re-reads the configuration as described above; the unit's `ExecReload`
+sends `SIGHUP`. Stopping sends `SIGTERM`, which the server treats like Ctrl-C: it stops accepting
+and drains active forwards for up to 10 seconds, which is what `TimeoutStopSec=15s` leaves room for.
+
+Three things in the unit are load bearing rather than decorative:
+
+- `RestrictAddressFamilies=` has to keep `AF_NETLINK`. iroh enumerates local interfaces and watches
+  for network changes to find direct paths, and the portmapper needs it as well. Drop it and the
+  server still works, but relays everything.
+- `CapabilityBoundingSet=` is empty because the server needs no capability: it dials its backends
+  outbound and binds an ephemeral UDP port. It therefore cannot bind a port below 1024, which it
+  never has cause to.
+- `ProtectSystem=strict` leaves the whole filesystem read-only, so
+  `KVLOG_COLLECTOR_CONFIG=SingleFile:/var/log/am-server.log` cannot work. The unit declares
+  `LogsDirectory=am-server`, so write to `/var/log/am-server/` instead, or leave logs on the journal.
+
+If the service ever fails to start on an unusual kernel or distribution, relax `ProcSubset=pid`
+first, then `SystemCallFilter=`. Check the result with `systemd-analyze security am-server`.
 
 ## Logging
 
@@ -202,9 +274,14 @@ Connection logs distinguish the selected iroh path:
 - The client deliberately runs its connection and forwarding tasks on one thread. This keeps
   scheduling overhead and latency down for its intended modest-throughput workload; benchmarks for
   this implementation were better than with a multithreaded client runtime.
-- The forward catalog is fetched on every dial, so a client that has been idle picks up a server whose
-  forwards have changed. A client holding a live connection does not, and each connection to a port
-  the server has since dropped fails with a logged warning until it reconnects.
+- The forward catalog is fetched on every dial, so a client that has been idle picks up a server
+  whose forwards have changed. A client holding a live connection does not see forwards added since
+  it dialled, and each connection to a forward the server has since dropped fails with a logged
+  warning until it reconnects. Names it already knows keep working across a server reload, including
+  retargeted ones, because a name holds its wire ID for the life of the server process.
+- Reloading the server configuration never interrupts a transfer. Every new stream is authorised
+  against the configuration in force at that moment, so a client that has been revoked or narrowed
+  stops being able to open anything more while what it is already forwarding finishes.
 - A dial that wins no connection within 30 seconds gives up rather than leaving the local socket
   waiting, and further local connections fail immediately for the next 2 seconds rather than each
   queueing behind a dial of their own.
@@ -221,16 +298,16 @@ Connection logs distinguish the selected iroh path:
   work is refused rather than queued. Each stream has a 4 MiB receive window, while each side caps
   aggregate receive and unacknowledged send data at 16 MiB per connection.
 - Each configured client also has its own budget, 16 connections and 128 streams, so one client
-  cannot deny service to the others by reconnecting in a loop or opening every forward at once.
-  Anonymous clients share only the server-wide limits, since a fresh identity costs an attacker
-  nothing. At the connection limit the server asks new peers to retry with a token rather than
-  refusing outright, which makes an unreachable source address stop being worth anything.
+  cannot deny service to the others by reconnecting in a loop or opening every forward at once. At
+  the connection limit the server asks new peers to retry with a token rather than refusing
+  outright, which makes an unreachable source address stop being worth anything.
 - Stream headers and backend connection attempts time out after 10 seconds. Listener accept errors
   back off briefly to avoid a tight error loop during file-descriptor exhaustion.
 - On Ctrl-C both binaries stop accepting and give forwards already copying bytes up to 10 seconds
-  to finish before the connection is torn down.
-- The server warns at startup about an `allow` entry naming a port with no forward, and about a
-  config file other accounts can read, but starts either way.
+  to finish before the connection is torn down. The server treats `SIGTERM` the same way, so it
+  stops cleanly under a service manager without needing a `KillSignal` override.
+- The server warns at startup about an `allow` entry naming a forward that is not configured, and
+  about a config file other accounts can read, but starts either way. A reload re-checks both.
 - Nagle's algorithm is disabled on both TCP hops, so interactive protocols are not delayed
   waiting for the peer's ACK.
 - The forwarding paths avoid intermediate payload copies where the APIs permit it: TCP reads are

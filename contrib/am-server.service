@@ -1,0 +1,65 @@
+[Unit]
+Description=AM TCP tunnel server
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=am-server
+Group=am-server
+ExecStart=/usr/local/bin/am-server serve /etc/am-server/am-server.toml
+
+# `systemctl reload am-server` re-reads the configuration file in place. Clients stay connected
+# and transfers already in progress are not interrupted. A file that fails to parse is reported
+# and ignored, leaving the running configuration in place.
+ExecReload=/bin/kill -HUP $MAINPID
+
+Restart=on-failure
+RestartSec=5s
+
+# am-server stops accepting on SIGINT or SIGTERM and drains active forwards for up to 10 seconds.
+TimeoutStopSec=15s
+
+# ProtectSystem=strict leaves every path read-only, so a log file needs a directory of its own.
+# Point KVLOG_COLLECTOR_CONFIG at /var/log/am-server/ to use it, or leave logs on the journal.
+LogsDirectory=am-server
+LogsDirectoryMode=0750
+
+UMask=0077
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+# Relax this to `all` first if a future dependency needs /proc/meminfo or /proc/sys.
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+
+# AF_NETLINK is required, not optional: iroh enumerates local interfaces and watches for network
+# changes to find direct paths, and the portmapper needs it too. Without it the server falls back
+# to relaying everything. AF_UNIX reaches the journal and the local resolver.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+# The server dials its backends outbound and binds an ephemeral UDP port, so it needs no
+# capability at all. Give it none, and no way to acquire one.
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

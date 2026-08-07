@@ -31,8 +31,6 @@ pub struct Config {
     pub key: SecretKey,
     /// The named forwards clients may ask for.
     pub forwards: BTreeMap<String, Forward>,
-    /// Whether clients not listed in `clients` may connect.
-    pub allow_anonymous: bool,
     /// The clients allowed to connect.
     pub clients: Vec<Client>,
     /// Problems that do not stop the server starting, ready to log.
@@ -94,7 +92,12 @@ fn loose_permissions(_path: &Path) -> Option<String> {
     None
 }
 
-fn parse(source: &str, path: &Path) -> Result<Config, AnyError> {
+/// Parses a configuration file already held in memory, reporting positions against `path`.
+///
+/// # Errors
+///
+/// Returns every parse error found, one per line, each prefixed with its file position.
+pub fn parse(source: &str, path: &Path) -> Result<Config, AnyError> {
     let arena = Arena::new();
     let mut doc = match toml_spanner::parse(source, &arena) {
         Ok(doc) => doc,
@@ -145,17 +148,12 @@ impl<'de> FromToml<'de> for Config {
         let mut table = item.table_helper(ctx)?;
         let key = table.required_mapped("key", secret_key);
         let forwards = table.required::<Forwards>("forward");
-        let allow_anonymous = table.optional::<bool>("allow_anonymous").unwrap_or(false);
         let clients = table.optional::<Clients>("client");
         let empty = table.require_empty();
         let key = key?;
         let forwards = forwards?;
         let clients = clients.unwrap_or_default();
         empty?;
-        if allow_anonymous && !clients.clients.is_empty() {
-            ctx.report_error_at("allow_anonymous cannot be combined with client entries", item.span());
-            return Err(Failed);
-        }
         // An `allow` naming a missing forward is safe but pointless, and it is almost
         // always a typo for one that exists. The runtime refuses it either way.
         let mut warnings = Vec::new();
@@ -169,7 +167,7 @@ impl<'de> FromToml<'de> for Config {
                  which is not configured and so grants nothing"
             ));
         }
-        Ok(Config { key, forwards: forwards.0, allow_anonymous, clients: clients.clients, warnings })
+        Ok(Config { key, forwards: forwards.0, clients: clients.clients, warnings })
     }
 }
 
@@ -338,19 +336,17 @@ mod tests {
     }
 
     #[test]
-    fn anonymous_access_requires_explicit_opt_in() {
+    fn anonymous_access_is_not_supported() {
         let source = format!("key = \"{}\"\n[forward.web]\ntarget = \"127.0.0.1:8080\"\n", key());
         let config = parse(&source, Path::new("test.toml")).unwrap();
-        assert!(!config.allow_anonymous);
         assert!(config.forwards["web"].info.is_empty());
 
         let source = format!(
             "key = \"{}\"\nallow_anonymous = true\n[forward.web]\ntarget = \"127.0.0.1:8080\"\ninfo = \"Web UI\"\n",
             key()
         );
-        let config = parse(&source, Path::new("test.toml")).unwrap();
-        assert!(config.allow_anonymous);
-        assert_eq!(config.forwards["web"].info, "Web UI");
+        let error = parse(&source, Path::new("test.toml")).unwrap_err();
+        assert!(error.to_string().contains("unexpected key at `allow_anonymous`"), "{error:#}");
     }
 
     #[test]
@@ -402,16 +398,5 @@ mod tests {
         );
         let config = parse(&source, Path::new("test.toml")).unwrap();
         assert!(config.warnings.is_empty(), "{:?}", config.warnings);
-    }
-
-    #[test]
-    fn rejects_anonymous_mode_with_client_rules() {
-        let client = SecretKey::generate().public();
-        let source = format!(
-            "key = \"{}\"\nallow_anonymous = true\n[forward.web]\ntarget = \"127.0.0.1:8080\"\n[client.alice]\nkey = \"{client}\"\n",
-            key()
-        );
-        let error = parse(&source, Path::new("test.toml")).unwrap_err();
-        assert!(error.to_string().contains("allow_anonymous cannot be combined"));
     }
 }
