@@ -92,7 +92,7 @@ enum Command {
 
 #[tokio::main]
 async fn main() {
-    let logger = kvlog::spawn_collector_from_env(Some("am-server"), true);
+    let logger = kvlog::collector::init_stdout_logger();
     let args = Args::parse();
     let result = match args.command {
         Command::Serve { identity, config } => serve(&identity, &config).await,
