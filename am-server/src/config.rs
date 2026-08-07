@@ -28,6 +28,8 @@ use iroh::{EndpointId, SecretKey};
 use n0_error::{AnyError, StdResultExt, bail_any};
 use toml_spanner::{Arena, Context, Error, Failed, FromToml, Item, Span, Spanned, Value};
 
+use crate::config_diagnostics;
+
 /// A parsed configuration file.
 #[derive(Debug)]
 pub struct Config {
@@ -65,7 +67,7 @@ pub struct Forward {
 ///
 /// # Errors
 ///
-/// Returns every parse error found, one per line, each prefixed with its file position.
+/// Returns every parse error found as an annotated source snippet.
 pub fn load(path: &Path) -> Result<Config, AnyError> {
     let source = std::fs::read_to_string(path).with_std_context(|_| format!("reading {}", path.display()))?;
     let mut config = parse(&source, path)?;
@@ -100,12 +102,12 @@ fn loose_permissions(_path: &Path) -> Option<String> {
 ///
 /// # Errors
 ///
-/// Returns every parse error found, one per line, each prefixed with its file position.
+/// Returns every parse error found as an annotated source snippet.
 pub fn parse(source: &str, path: &Path) -> Result<Config, AnyError> {
     let arena = Arena::new();
     let mut doc = match toml_spanner::parse(source, &arena) {
         Ok(doc) => doc,
-        Err(error) => bail_any!("{}", report(source, path, &error)),
+        Err(error) => bail_any!("{}", config_diagnostics::render(source, path, &[error])),
     };
     match doc.to::<Config>() {
         Ok(mut config) => {
@@ -115,21 +117,10 @@ pub fn parse(source: &str, path: &Path) -> Result<Config, AnyError> {
             Ok(config)
         }
         Err(errors) => {
-            let mut message = String::new();
-            for error in &errors.errors {
-                if !message.is_empty() {
-                    message.push('\n');
-                }
-                message.push_str(&report(source, path, error));
-            }
+            let message = config_diagnostics::render(source, path, &errors.errors);
             bail_any!("{message}")
         }
     }
-}
-
-fn report(source: &str, path: &Path, error: &Error) -> String {
-    let (line, column) = line_column(source, error.span().start as usize);
-    format!("{}:{line}:{column}: {}", path.display(), error.message_with_path(source))
 }
 
 fn line_column(source: &str, offset: usize) -> (usize, usize) {
@@ -354,6 +345,16 @@ mod tests {
         );
         let error = parse(&source, Path::new("test.toml")).unwrap_err();
         assert!(error.to_string().contains("unexpected key at `allow_anonymous`"), "{error:#}");
+    }
+
+    #[test]
+    fn parse_errors_are_rendered_as_annotated_snippets() {
+        let source = format!("key = \"{}\"\n[forward.web]\ntarget = 42\n", key());
+        let error = parse(&source, Path::new("test.toml")).unwrap_err().to_string();
+
+        assert!(error.contains("error:"), "{error}");
+        assert!(error.contains("test.toml:3"), "{error}");
+        assert!(error.contains("target = 42"), "{error}");
     }
 
     #[test]

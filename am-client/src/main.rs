@@ -463,7 +463,7 @@ struct Tunnel {
 
 impl Tunnel {
     /// Returns the live connection to the server, dialling if there is none or it has closed.
-    async fn connection(&self) -> Result<Session> {
+    async fn session(&self) -> Result<Session> {
         let mut held = self.session.lock().await;
         if let Some(session) = &*held
             && session.connection.close_reason().is_none()
@@ -658,7 +658,7 @@ async fn open(tunnel: Rc<Tunnel>, tcp: TcpStream, peer: SocketAddr, remote: &str
 async fn open_forward_stream(tunnel: &Tunnel, remote: &str) -> Result<(u16, PathWatch, (SendStream, RecvStream))> {
     let mut retried = false;
     loop {
-        let session = tunnel.connection().await?;
+        let session = tunnel.session().await?;
         let id = session.forward_id(remote)?;
         if let Some(streams) = open_stream(&session.connection).await? {
             return Ok((id, session.path, streams));
@@ -962,7 +962,7 @@ mod tests {
                     let watching = tokio::task::spawn_local(close_when_idle(tunnel.clone(), activity.clone(), IDLE));
                     // Activity covers the dial, exactly as `listen` tracks it across `open`.
                     let active_forward = activity.try_start().expect("within the limit");
-                    let session = tunnel.connection().await.unwrap();
+                    let session = tunnel.session().await.unwrap();
                     assert_eq!(
                         session.forward_id("admin-http").unwrap(),
                         7,
@@ -981,7 +981,7 @@ mod tests {
                     assert!(session.connection.close_reason().is_some(), "the idle connection was dropped, not closed");
 
                     let active_forward = activity.try_start().expect("within the limit");
-                    let session = tunnel.connection().await.unwrap();
+                    let session = tunnel.session().await.unwrap();
                     assert!(
                         session.connection.close_reason().is_none(),
                         "the redial did not produce a live connection"
@@ -1012,7 +1012,7 @@ mod tests {
             let err = open(tunnel.clone(), tcp, peer, "missing").await.expect_err("an unserved name was forwarded");
             assert!(format!("{err:#}").contains("the server does not serve `missing`"), "unhelpful error: {err:#}");
 
-            let session = tunnel.connection().await.unwrap();
+            let session = tunnel.session().await.unwrap();
             assert_eq!(session.forward_id("admin-http").unwrap(), 7, "the served catalog was lost with the failure");
 
             tunnel.endpoint.close().await;
@@ -1033,7 +1033,7 @@ mod tests {
             )
             .await;
             let tunnel = stub_tunnel(&server, vec!["admin-http"]).await;
-            let first = tunnel.connection().await.unwrap();
+            let first = tunnel.session().await.unwrap();
             assert_eq!(first.forward_id("admin-http").unwrap(), 7);
 
             let (mut blocker_send, _blocker_recv) = first.connection.open_bi().await.unwrap();
@@ -1090,9 +1090,9 @@ mod tests {
             let pairing = SecretKey::generate();
             let tunnel = stub_tunnel_with_pairing(&server, vec!["admin-http"], pairing.clone()).await;
 
-            let first = tunnel.connection().await.unwrap();
+            let first = tunnel.session().await.unwrap();
             tunnel.disconnect().await;
-            let second = tunnel.connection().await.unwrap();
+            let second = tunnel.session().await.unwrap();
             assert!(first.connection.close_reason().is_some(), "the first connection was not replaced");
             assert!(second.connection.close_reason().is_none());
 
@@ -1134,7 +1134,7 @@ mod tests {
 
             let pairing = SecretKey::generate();
             let tunnel = stub_tunnel_with_pairing(&endpoint, Vec::new(), pairing.clone()).await;
-            let Err(err) = tunnel.connection().await else {
+            let Err(err) = tunnel.session().await else {
                 panic!("a refused client dialled successfully");
             };
             let err = format!("{err:#}");

@@ -1,6 +1,7 @@
 //! Serves TCP backends over iroh to any number of tunnel clients.
 
 mod config;
+mod config_diagnostics;
 #[cfg(test)]
 mod tests;
 

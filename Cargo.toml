@@ -4,6 +4,7 @@ members = ["am-proto", "am-client", "am-server"]
 
 [workspace.dependencies]
 am-proto = { path = "am-proto" }
+annotate-snippets = "0.12.10"
 clap = { version = "4", features = ["derive"] }
 iroh = { version = "1.0.3", default-features = false, features = [
   "fast-apple-datapath",
