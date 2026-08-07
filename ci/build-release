@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+target="${TARGET:-x86_64-unknown-linux-musl}"
+version="${1:-}"
+version="${version#v}"
+
+manifest_version="$(cargo pkgid -p am-client | sed 's/.*#//')"
+if [[ -z "$version" ]]; then
+  version="$manifest_version"
+fi
+
+for package in am-proto am-client am-server; do
+  package_version="$(cargo pkgid -p "$package" | sed 's/.*#//')"
+  if [[ "$package_version" != "$version" ]]; then
+    echo "$package version $package_version does not match release version $version" >&2
+    exit 1
+  fi
+done
+
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+output_dir="${RELEASE_OUTPUT_DIR:-dist}"
+archive_name="am-tunnel-$version-$target"
+archive="$output_dir/$archive_name.tar.gz"
+checksum="$archive.sha256"
+
+cargo build --locked --profile dist --target "$target" --workspace --bins
+
+binary_dir="$CARGO_TARGET_DIR/$target/dist"
+for name in am-client am-server; do
+  binary="$binary_dir/$name"
+  if [[ ! -x "$binary" ]]; then
+    echo "release binary does not exist or is not executable: $binary" >&2
+    exit 1
+  fi
+  if readelf -d "$binary" 2>/dev/null | grep -q '(NEEDED)'; then
+    echo "release binary is dynamically linked: $binary" >&2
+    exit 1
+  fi
+done
+
+mkdir -p "$output_dir"
+staging_root="$(mktemp -d)"
+trap 'rm -rf "$staging_root"' EXIT
+mkdir "$staging_root/$archive_name"
+install -m 0755 "$binary_dir/am-client" "$staging_root/$archive_name/am-client"
+install -m 0755 "$binary_dir/am-server" "$staging_root/$archive_name/am-server"
+
+source_date_epoch="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
+tar \
+  --sort=name \
+  --mtime="@$source_date_epoch" \
+  --owner=0 \
+  --group=0 \
+  --numeric-owner \
+  -C "$staging_root" \
+  -cf - \
+  "$archive_name" | gzip -n > "$archive"
+
+(
+  cd "$output_dir"
+  sha256sum "$archive_name.tar.gz" > "$archive_name.tar.gz.sha256"
+)
+
+echo "created $archive"
+echo "created $checksum"

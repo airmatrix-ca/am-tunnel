@@ -10,6 +10,26 @@ cargo build --release
 
 Binaries land in `target/release/am-server` and `target/release/am-client`.
 
+## Release
+
+Install the `x86_64-unknown-linux-musl` Rust target and a musl linker, then build the same archive
+produced by CI:
+
+```
+rustup target add x86_64-unknown-linux-musl
+ci/build-release
+```
+
+The version defaults to the workspace package version. The archive and its `.sha256` checksum are
+written to `dist/`. To verify a downloaded release, place both files in the same directory and run:
+
+```
+sha256sum --check am-tunnel-<version>-x86_64-unknown-linux-musl.tar.gz.sha256
+```
+
+Pushing a tag named either `v<version>` or `<version>` runs this build and attaches both files to a
+GitHub Release. The tag version must match the workspace package version.
+
 ## Serving
 
 Create the server identity. It prints the public key clients dial:
