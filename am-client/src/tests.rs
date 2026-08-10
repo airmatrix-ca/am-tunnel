@@ -6,6 +6,39 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 #[test]
+fn accepts_configured_and_direct_join_forms() {
+    let configured = Args::try_parse_from(["am-client", "join", "xo"]).unwrap();
+    let Command::Join(configured) = configured.command else {
+        panic!("join parsed as another command");
+    };
+    assert_eq!(configured.profile.as_deref(), Some("xo"));
+
+    let server = SecretKey::generate().public().to_string();
+    let direct = Args::try_parse_from([
+        "am-client",
+        "join",
+        "--server",
+        &server,
+        "--forward",
+        "127.0.0.9:10080:ptz-http",
+    ])
+    .unwrap();
+    let Command::Join(direct) = direct.command else {
+        panic!("join parsed as another command");
+    };
+    assert_eq!(direct.server.unwrap().to_string(), server);
+    assert_eq!(direct.forwards.len(), 1);
+}
+
+#[test]
+fn configured_join_conflicts_with_direct_flags() {
+    let server = SecretKey::generate().public().to_string();
+    assert!(Args::try_parse_from(["am-client", "join", "xo", "--server", &server]).is_err());
+    assert!(Args::try_parse_from(["am-client", "join", "xo", "--forward", "8080:web"]).is_err());
+    assert!(Args::try_parse_from(["am-client", "join"]).is_err());
+}
+
+#[test]
 fn parses_default_and_explicit_bind_addresses() {
     let default: Mapping = "8080:admin-http".parse().unwrap();
     assert_eq!(default.bind, "127.0.0.1:8080".parse().unwrap());

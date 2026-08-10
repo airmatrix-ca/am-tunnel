@@ -33,6 +33,22 @@ ssh
 
 Map those names onto local listeners:
 
+```toml
+# $XDG_CONFIG_HOME/am-client/config.toml, or ~/.config/am-client/config.toml
+[server.xo]
+public-key = "26a34fb..."
+
+[server.xo.forward]
+"127.0.0.1:9304" = "admin-http"
+"127.0.0.1:3821" = "ssh"
+```
+
+```
+am-client join xo
+```
+
+Alternatively, provide the server and mappings directly:
+
 ```
 am-client join -d 9304:admin-http -d 3821:ssh --server 26a34fb...
 ```

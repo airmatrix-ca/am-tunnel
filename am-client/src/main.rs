@@ -1,5 +1,6 @@
 //! Maps named forwards served by an `am-server` onto local TCP listeners.
 
+mod config;
 mod identity;
 
 use std::{cell::Cell, fmt::Write as _, io, net::SocketAddr, rc::Rc, str::FromStr, time::Duration};
@@ -65,12 +66,21 @@ enum Command {
 
 #[derive(Parser)]
 struct JoinArgs {
+    /// Name of a server configured in $XDG_CONFIG_HOME/am-client/config.toml.
+    #[clap(value_name = "NAME", conflicts_with_all = ["server", "forwards"])]
+    profile: Option<String>,
+
     /// Public key of the server to join.
-    #[clap(long)]
-    server: EndpointId,
+    #[clap(long, required_unless_present = "profile")]
+    server: Option<EndpointId>,
 
     /// Forward mapping to serve, binding 127.0.0.1 by default. Repeat for more than one.
-    #[clap(long = "forward", short = 'd', value_name = "[BIND:]LOCAL:NAME")]
+    #[clap(long = "forward", short = 'd', value_name = "[BIND:]LOCAL:NAME", requires = "server")]
+    forwards: Vec<Mapping>,
+}
+
+struct ResolvedJoinArgs {
+    server: EndpointId,
     forwards: Vec<Mapping>,
 }
 
@@ -145,7 +155,13 @@ impl FromStr for Mapping {
         let Some((local, remote)) = text.rsplit_once(':') else {
             return Err("expected [BIND:]LOCAL:NAME".to_string());
         };
-        if !valid_forward_name(remote) {
+        Mapping::from_parts(local, remote.to_string())
+    }
+}
+
+impl Mapping {
+    fn from_parts(local: &str, remote: String) -> Result<Mapping, String> {
+        if !valid_forward_name(&remote) {
             return Err(format!("`{remote}` is not a lowercase forward name"));
         }
         let bind = match local.parse::<u16>() {
@@ -155,11 +171,23 @@ impl FromStr for Mapping {
                 Err(_) => return Err(format!("`{local}` is not a port or a socket address")),
             },
         };
-        Ok(Mapping { bind, remote: remote.to_string() })
+        Ok(Mapping { bind, remote })
     }
 }
 
-fn join_entry(args: JoinArgs, identities: IdentityStore) -> Result<()> {
+impl JoinArgs {
+    fn resolve(self) -> Result<ResolvedJoinArgs> {
+        if let Some(profile) = self.profile {
+            return config::load_server(&profile);
+        }
+        let Some(server) = self.server else {
+            bail_any!("a server profile or --server is required");
+        };
+        Ok(ResolvedJoinArgs { server, forwards: self.forwards })
+    }
+}
+
+fn join_entry(args: ResolvedJoinArgs, identities: IdentityStore) -> Result<()> {
     let runtime = tokio::runtime::LocalRuntime::new().expect("Runtime is supported on OS");
     // Note: we use spawn_local and then block on the task primarly as an optimization here.
     let task = runtime.spawn_local(join(args, identities));
@@ -265,7 +293,7 @@ fn main() {
     let logger = kvlog::spawn_collector_from_env(Some("am-client"), true);
     let args = Args::parse();
     let result = IdentityStore::discover(args.identity_dir).and_then(|identities| match args.command {
-        Command::Join(args) => join_entry(args, identities),
+        Command::Join(args) => join_entry(args.resolve()?, identities),
         Command::Pair(args) => {
             let pairing = identities.get(args.server)?;
             println!("{}", pairing.public());
@@ -290,9 +318,9 @@ fn main() {
     std::process::exit(code);
 }
 
-async fn join(args: JoinArgs, identities: IdentityStore) -> Result<()> {
+async fn join(args: ResolvedJoinArgs, identities: IdentityStore) -> Result<()> {
     if args.forwards.is_empty() {
-        bail_any!("no forward mappings given, pass at least one -d LOCAL:NAME");
+        bail_any!("no forward mappings configured or passed; add one to the profile or pass -d LOCAL:NAME");
     }
     #[cfg(unix)]
     let (mut interrupt, mut terminate) = {

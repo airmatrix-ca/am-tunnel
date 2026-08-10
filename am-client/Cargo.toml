@@ -13,4 +13,5 @@ kvlog.workspace = true
 n0-error.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+toml-spanner = { workspace = true, features = ["derive"] }
 mimalloc.workspace = true
