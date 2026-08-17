@@ -1,6 +1,7 @@
 //! Maps named forwards served by an `am-server` onto local TCP listeners.
 
 mod config;
+mod dirs;
 mod identity;
 
 use std::{cell::Cell, fmt::Write as _, io, net::SocketAddr, rc::Rc, str::FromStr, time::Duration};

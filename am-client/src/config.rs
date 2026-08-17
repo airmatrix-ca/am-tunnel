@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    env, fs,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -54,20 +54,7 @@ fn parse_server(source: &str, path: &Path, name: &str) -> Result<ResolvedJoinArg
 }
 
 fn default_path() -> Result<PathBuf> {
-    config_path(env::var_os("XDG_CONFIG_HOME").map(PathBuf::from), env::var_os("HOME").map(PathBuf::from))
-}
-
-fn config_path(xdg: Option<PathBuf>, home: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(root) = xdg {
-        if !root.is_absolute() {
-            bail_any!("XDG_CONFIG_HOME must be an absolute path");
-        }
-        return Ok(root.join("am-client").join("config.toml"));
-    }
-    if let Some(home) = home {
-        return Ok(home.join(".config").join("am-client").join("config.toml"));
-    }
-    bail_any!("cannot find a home directory; set XDG_CONFIG_HOME or HOME")
+    Ok(crate::dirs::config_dir()?.join("config.toml"))
 }
 
 #[cfg(test)]
@@ -96,10 +83,12 @@ public-key = "{public_key}"
 
         assert_eq!(selected.server, public_key);
         assert_eq!(selected.forwards.len(), 4);
-        assert!(selected
-            .forwards
-            .iter()
-            .any(|mapping| mapping.bind == "127.0.0.9:10080".parse().unwrap() && mapping.remote == "ptz-http"));
+        assert!(
+            selected
+                .forwards
+                .iter()
+                .any(|mapping| mapping.bind == "127.0.0.9:10080".parse().unwrap() && mapping.remote == "ptz-http")
+        );
     }
 
     #[test]
@@ -109,14 +98,12 @@ public-key = "{public_key}"
         assert!(parse_server(&missing, Path::new("config.toml"), "other").is_err());
         assert!(parse_server(&missing, Path::new("config.toml"), "xo").is_err());
 
-        let bad_bind = format!(
-            "[server.xo]\npublic-key = \"{public_key}\"\n[server.xo.forward]\nnot-an-address = \"ptz-http\"\n"
-        );
+        let bad_bind =
+            format!("[server.xo]\npublic-key = \"{public_key}\"\n[server.xo.forward]\nnot-an-address = \"ptz-http\"\n");
         assert!(parse_server(&bad_bind, Path::new("config.toml"), "xo").is_err());
 
-        let bad_name = format!(
-            "[server.xo]\npublic-key = \"{public_key}\"\n[server.xo.forward]\n\"127.0.0.1:80\" = \"PTZ\"\n"
-        );
+        let bad_name =
+            format!("[server.xo]\npublic-key = \"{public_key}\"\n[server.xo.forward]\n\"127.0.0.1:80\" = \"PTZ\"\n");
         assert!(parse_server(&bad_name, Path::new("config.toml"), "xo").is_err());
     }
 
@@ -130,20 +117,5 @@ public-key = "{public_key}"
             "[server.xo]\npublic-key = \"{public_key}\"\nextra = true\n[server.xo.forward]\n\"127.0.0.1:80\" = \"web\"\n"
         );
         assert!(parse_server(&unknown, Path::new("config.toml"), "xo").is_err());
-    }
-
-    #[test]
-    fn config_path_prefers_xdg_and_falls_back_to_home() {
-        let xdg = env::current_dir().unwrap().join("xdg");
-        assert_eq!(
-            config_path(Some(xdg.clone()), Some(PathBuf::from("home"))).unwrap(),
-            xdg.join("am-client").join("config.toml")
-        );
-        assert_eq!(
-            config_path(None, Some(PathBuf::from("home"))).unwrap(),
-            PathBuf::from("home/.config/am-client/config.toml")
-        );
-        assert!(config_path(Some(PathBuf::from("relative")), Some(PathBuf::from("home"))).is_err());
-        assert!(config_path(None, None).is_err());
     }
 }

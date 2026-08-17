@@ -156,17 +156,7 @@ fn default_root() -> Result<PathBuf> {
     if let Some(root) = env::var_os(IDENTITY_DIR_ENV) {
         return Ok(PathBuf::from(root));
     }
-    if let Some(root) = env::var_os("XDG_CONFIG_HOME") {
-        let root = PathBuf::from(root);
-        if !root.is_absolute() {
-            bail_any!("XDG_CONFIG_HOME must be an absolute path");
-        }
-        return Ok(root.join("am-client").join("identities"));
-    }
-    if let Some(home) = env::var_os("HOME") {
-        return Ok(PathBuf::from(home).join(".config").join("am-client").join("identities"));
-    }
-    bail_any!("cannot find a home directory; pass --identity-dir or set {IDENTITY_DIR_ENV}")
+    Ok(crate::dirs::config_dir()?.join("identities"))
 }
 
 enum LoadError {

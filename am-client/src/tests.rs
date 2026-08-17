@@ -1,4 +1,3 @@
-
 use super::*;
 use am_proto::{AUTH_FRAME_LEN, AuthFrame, auth_binding, decode_open, encode_forwards};
 use iroh::address_lookup::memory::MemoryLookup;
@@ -14,15 +13,9 @@ fn accepts_configured_and_direct_join_forms() {
     assert_eq!(configured.profile.as_deref(), Some("xo"));
 
     let server = SecretKey::generate().public().to_string();
-    let direct = Args::try_parse_from([
-        "am-client",
-        "join",
-        "--server",
-        &server,
-        "--forward",
-        "127.0.0.9:10080:ptz-http",
-    ])
-    .unwrap();
+    let direct =
+        Args::try_parse_from(["am-client", "join", "--server", &server, "--forward", "127.0.0.9:10080:ptz-http"])
+            .unwrap();
     let Command::Join(direct) = direct.command else {
         panic!("join parsed as another command");
     };
